@@ -2,8 +2,9 @@
 
 Sentinel is an enterprise software supply-chain security and risk intelligence
 platform. This repository currently contains the Phase 0 development foundation:
-the API, frontend, PostgreSQL, Redis, a Dramatiq worker, and database migrations.
-Scanning and security features are not implemented in this phase.
+the API, frontend, PostgreSQL, Redis, a Dramatiq worker, tenant-aware identity,
+repository registration, audit events, and database migrations. Scanner and
+security analysis features are not implemented yet.
 
 ## Requirements
 
@@ -31,6 +32,42 @@ The API readiness response reports PostgreSQL and Redis independently. The
 `migrate` service runs `alembic upgrade head` before the API and worker start.
 The worker listens to the `default` Dramatiq queue; its `worker_probe` actor is
 an infrastructure smoke-test actor, not a scan implementation.
+
+The sample JWT signing key is for local development only. Generate a unique
+value before starting any shared deployment and put it in `.env` as
+`SENTINEL_JWT_SECRET_KEY`:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+### Identity and repository API
+
+Register a user, authenticate, then create a tenant. The creator receives the
+`OWNER` role. Tenant IDs are taken from the URL and checked against the
+authenticated user's membership; a request body cannot grant tenant access.
+Tenant owners/admins can invite already registered users using their email.
+
+```text
+POST /api/v1/auth/register
+POST /api/v1/auth/token
+GET  /api/v1/auth/me
+POST /api/v1/tenants
+GET  /api/v1/tenants
+POST /api/v1/tenants/{tenant_id}/memberships
+GET  /api/v1/tenants/{tenant_id}/memberships
+POST /api/v1/tenants/{tenant_id}/repositories
+GET  /api/v1/tenants/{tenant_id}/repositories
+GET  /api/v1/tenants/{tenant_id}/repositories/{repository_id}
+PATCH /api/v1/tenants/{tenant_id}/repositories/{repository_id}
+DELETE /api/v1/tenants/{tenant_id}/repositories/{repository_id}
+GET  /api/v1/tenants/{tenant_id}/audit-events
+```
+
+All tenant APIs require a bearer access token. Owners/admins manage repository
+associations; all tenant members can view them. Only owners can grant owner or
+admin roles. Administrators may grant analyst, developer, or viewer roles.
+Repository removal is a soft removal so audit history remains available.
 
 Check service and migration status:
 
@@ -98,7 +135,9 @@ default. Set `VITE_API_PROXY_TARGET` to override the target.
 
 Application settings are centralized in `backend/app/core/config.py` and use
 the `SENTINEL_` environment prefix. Docker Compose reads `.env`; copy
-`.env.example` to `.env` before starting. Never commit real credentials.
+`.env.example` to `.env` before starting. Never commit real credentials. The
+development JWT key shown in the example must not be used outside an isolated
+local environment.
 
 ## Project layout
 

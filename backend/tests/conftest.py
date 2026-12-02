@@ -1,0 +1,69 @@
+from collections.abc import Iterator
+import os
+from urllib.parse import urlparse
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.core import config
+from app.core.config import Settings
+from app.db.base import Base
+from app.db.session import get_db
+from app.main import app
+
+
+@pytest.fixture
+def database_engine():
+    test_database_url = os.getenv("SENTINEL_TEST_DATABASE_URL")
+    if test_database_url:
+        database_name = urlparse(test_database_url).path.rsplit("/", 1)[-1]
+        if database_name != "sentinel_test":
+            raise RuntimeError("SENTINEL_TEST_DATABASE_URL must point to a database named sentinel_test")
+        engine = create_engine(test_database_url)
+    else:
+        engine = create_engine(
+            "sqlite+pysqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+
+        @event.listens_for(engine, "connect")
+        def enable_foreign_keys(connection, _record) -> None:
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    Base.metadata.create_all(engine)
+    yield engine
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def client(database_engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    settings = Settings(
+        jwt_secret_key=SecretStr("test-signing-key-that-is-at-least-32-characters-long"),
+        jwt_issuer="sentinel-tests",
+    )
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    test_session_factory = sessionmaker(
+        bind=database_engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    def override_get_db() -> Iterator[Session]:
+        session = test_session_factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()

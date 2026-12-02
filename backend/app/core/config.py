@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +15,9 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     log_level: str = "INFO"
     service_name: str = "sentinel"
+    jwt_secret_key: SecretStr | None = None
+    jwt_access_token_minutes: int = Field(default=15, ge=1, le=1440)
+    jwt_issuer: str = "sentinel"
 
 
 @lru_cache

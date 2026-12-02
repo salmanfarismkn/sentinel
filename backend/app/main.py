@@ -3,7 +3,10 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI
 
+from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
+from app.api.routes.repositories import router as repositories_router
+from app.api.routes.tenants import router as tenants_router
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_database
 from app.services.health import close_redis
@@ -30,6 +33,9 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     application.include_router(health_router)
+    application.include_router(auth_router)
+    application.include_router(tenants_router)
+    application.include_router(repositories_router)
     return application
 
 
