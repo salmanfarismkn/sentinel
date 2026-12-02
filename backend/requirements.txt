@@ -1,0 +1,10 @@
+alembic==1.15.2
+dramatiq[redis]==1.17.1
+fastapi==0.115.12
+psycopg[binary]==3.2.6
+pydantic==2.10.6
+pydantic-settings==2.8.1
+redis==5.2.1
+SQLAlchemy==2.0.40
+structlog==25.1.0
+uvicorn[standard]==0.34.0
