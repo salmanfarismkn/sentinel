@@ -8,6 +8,5 @@ logger = get_logger(__name__)
 
 
 @dramatiq.actor(broker=broker, queue_name="default")
-def worker_probe() -> str:
+def worker_probe() -> None:
     logger.info("worker_probe_processed")
-    return "ok"
