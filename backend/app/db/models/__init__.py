@@ -1,5 +1,14 @@
 from app.db.base import Base
 from app.db.models.audit import AuditEvent
+from app.db.models.container import (
+    ContainerFinding,
+    ContainerImage,
+    ContainerImageStatus,
+    ContainerRemediationStatus,
+    ContainerScan,
+    ContainerScanOutbox,
+    ContainerScanState,
+)
 from app.db.models.github import (
     GitHubConnection,
     GitHubCredentialType,
@@ -53,6 +62,13 @@ __all__ = [
     "AuditEvent",
     "Base",
     "CISAKnownExploitedVulnerability",
+    "ContainerFinding",
+    "ContainerImage",
+    "ContainerImageStatus",
+    "ContainerRemediationStatus",
+    "ContainerScan",
+    "ContainerScanOutbox",
+    "ContainerScanState",
     "DependencyChangeClassification",
     "GitHubConnection",
     "GitHubCredentialType",

@@ -36,11 +36,17 @@ class Settings(BaseSettings):
     syft_executable: str = "syft"
     grype_executable: str = "grype"
     gitleaks_executable: str = "gitleaks"
+    trivy_executable: str = "trivy"
     grype_db_cache_dir: str | None = None
+    registry_credentials_encryption_key: SecretStr | None = None
     scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     scan_grype_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     scan_gitleaks_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    scan_trivy_timeout_seconds: int = Field(default=900, ge=1, le=7200)
+    scan_trivy_max_output_bytes: int = Field(default=104_857_600, ge=1)
+    scan_trivy_max_image_size_bytes: int = Field(default=1_073_741_824, ge=1)
+    container_scan_max_attempts: int = Field(default=3, ge=1, le=10)
     scan_max_gitleaks_output_bytes: int = Field(default=104_857_600, ge=1)
     scan_gitleaks_history_profiles: str = "history,full"
     scan_max_repository_size_bytes: int = Field(default=1_073_741_824, ge=1)

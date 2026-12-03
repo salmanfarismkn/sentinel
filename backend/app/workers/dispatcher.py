@@ -14,7 +14,15 @@ from app.services.intelligence_refresh import (
     recover_abandoned_intelligence_refreshes,
 )
 from app.services.scan_jobs import dispatch_due_outbox, recover_abandoned_jobs
-from app.workers.tasks import enqueue_intelligence_refresh, enqueue_scan_job
+from app.services.container_scans import (
+    dispatch_due_container_outbox,
+    recover_abandoned_container_scans,
+)
+from app.workers.tasks import (
+    enqueue_container_scan,
+    enqueue_intelligence_refresh,
+    enqueue_scan_job,
+)
 
 configure_logging()
 logger = get_logger(__name__)
@@ -37,6 +45,11 @@ def run_dispatcher() -> None:
             try:
                 recover_abandoned_jobs(session_factory)
                 dispatch_due_outbox(session_factory, enqueue=enqueue_scan_job)
+                recover_abandoned_container_scans(session_factory)
+                dispatch_due_container_outbox(
+                    session_factory,
+                    enqueue=enqueue_container_scan,
+                )
                 recover_abandoned_intelligence_refreshes(session_factory)
                 enqueue_due_scheduled_refreshes(session_factory)
                 dispatch_due_intelligence_refreshes(

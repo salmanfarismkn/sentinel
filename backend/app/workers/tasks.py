@@ -6,6 +6,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import get_session_factory
 from app.services.scan_execution import execute_scan_job, process_scan_job
+from app.services.container_scans import process_container_scan
 from app.services.intelligence_refresh import process_intelligence_refresh
 from app.workers.broker import broker
 
@@ -61,5 +62,27 @@ def intelligence_refresh_ready(request_id: str) -> None:
         return
     process_intelligence_refresh(
         refresh_id,
+        session_factory=get_session_factory(),
+    )
+
+
+def enqueue_container_scan(scan_id: UUID) -> None:
+    container_scan_ready.send(str(scan_id))
+
+
+@dramatiq.actor(
+    broker=broker,
+    queue_name="default",
+    max_retries=0,
+    time_limit=(settings.scan_trivy_timeout_seconds + 60) * 1000,
+)
+def container_scan_ready(scan_id: str) -> None:
+    try:
+        container_scan_id = UUID(scan_id)
+    except (ValueError, TypeError):
+        logger.error("invalid_container_scan_message")
+        return
+    process_container_scan(
+        container_scan_id,
         session_factory=get_session_factory(),
     )
