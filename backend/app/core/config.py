@@ -21,6 +21,15 @@ class Settings(BaseSettings):
     github_webhook_secret: SecretStr | None = None
     github_token_encryption_key: SecretStr | None = None
     github_api_url: str = "https://api.github.com"
+    scan_job_execution_timeout_seconds: int = Field(default=900, ge=1, le=86400)
+    scan_job_max_attempts: int = Field(default=3, ge=1, le=10)
+    scan_job_retry_base_seconds: int = Field(default=5, ge=1, le=3600)
+    scan_job_retry_max_seconds: int = Field(default=300, ge=1, le=86400)
+    scan_job_recovery_grace_seconds: int = Field(default=60, ge=1, le=3600)
+    scan_outbox_poll_interval_seconds: int = Field(default=2, ge=1, le=60)
+    scan_outbox_batch_size: int = Field(default=100, ge=1, le=1000)
+    scan_worker_heartbeat_interval_seconds: int = Field(default=10, ge=1, le=300)
+    scan_worker_heartbeat_ttl_seconds: int = Field(default=30, ge=2, le=900)
 
 
 @lru_cache

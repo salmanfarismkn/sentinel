@@ -14,7 +14,13 @@ from app.db.models.repository import (
     RepositoryStatus,
     RepositoryVisibility,
 )
-from app.db.models.scan_job import ScanJob, ScanJobState
+from app.db.models.scan_job import (
+    ScanJob,
+    ScanJobOutbox,
+    ScanJobStage,
+    ScanJobStageState,
+    ScanJobState,
+)
 
 __all__ = [
     "AuditEvent",
@@ -31,6 +37,9 @@ __all__ = [
     "RepositoryVisibility",
     "Role",
     "ScanJob",
+    "ScanJobOutbox",
+    "ScanJobStage",
+    "ScanJobStageState",
     "ScanJobState",
     "Tenant",
     "User",
