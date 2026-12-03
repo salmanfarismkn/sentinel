@@ -48,6 +48,11 @@ def client(database_engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestCli
     settings = Settings(
         jwt_secret_key=SecretStr("test-signing-key-that-is-at-least-32-characters-long"),
         jwt_issuer="sentinel-tests",
+        github_webhook_secret=SecretStr("test-webhook-secret-that-is-at-least-32-characters"),
+        github_token_encryption_key=SecretStr(
+            "YMH1YHqCiSxV_R_HzVrUFCvuOSjwnM24XX_-8niWpXA="
+        ),
+        github_api_url="https://api.github.test",
     )
     monkeypatch.setattr(config, "get_settings", lambda: settings)
     test_session_factory = sessionmaker(

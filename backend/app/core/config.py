@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr | None = None
     jwt_access_token_minutes: int = Field(default=15, ge=1, le=1440)
     jwt_issuer: str = "sentinel"
+    github_webhook_secret: SecretStr | None = None
+    github_token_encryption_key: SecretStr | None = None
+    github_api_url: str = "https://api.github.com"
 
 
 @lru_cache

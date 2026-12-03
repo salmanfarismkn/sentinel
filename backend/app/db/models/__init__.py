@@ -1,5 +1,12 @@
 from app.db.base import Base
 from app.db.models.audit import AuditEvent
+from app.db.models.github import (
+    GitHubConnection,
+    GitHubCredentialType,
+    GitHubDeliveryScanJob,
+    GitHubWebhookDelivery,
+    GitHubWebhookDeliveryState,
+)
 from app.db.models.identity import Membership, Role, Tenant, User
 from app.db.models.repository import (
     Repository,
@@ -7,16 +14,24 @@ from app.db.models.repository import (
     RepositoryStatus,
     RepositoryVisibility,
 )
+from app.db.models.scan_job import ScanJob, ScanJobState
 
 __all__ = [
     "AuditEvent",
     "Base",
+    "GitHubConnection",
+    "GitHubCredentialType",
+    "GitHubDeliveryScanJob",
+    "GitHubWebhookDelivery",
+    "GitHubWebhookDeliveryState",
     "Membership",
     "Repository",
     "RepositoryProvider",
     "RepositoryStatus",
     "RepositoryVisibility",
     "Role",
+    "ScanJob",
+    "ScanJobState",
     "Tenant",
     "User",
 ]

@@ -71,6 +71,32 @@ associations; all tenant members can view them. Only owners can grant owner or
 admin roles. Administrators may grant analyst, developer, or viewer roles.
 Repository removal is a soft removal so audit history remains available.
 
+### GitHub integration and webhooks
+
+Connect a fine-grained GitHub token with repository metadata read access. The
+token is checked with GitHub, encrypted before it is stored, and never returned
+by the API. Generate a new Fernet key and configure the same
+`SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY` in the API and worker environment for
+any deployment beyond isolated local development.
+
+```text
+POST /api/v1/tenants/{tenant_id}/integrations/github/token
+POST /api/v1/tenants/{tenant_id}/integrations/github/repositories/{owner}/{repository}/sync
+POST /api/v1/webhooks/github
+```
+
+In the GitHub repository webhook settings, configure
+`SENTINEL_GITHUB_WEBHOOK_SECRET` as the webhook secret and subscribe to **Pushes**
+and **Pull requests**. Sentinel verifies `X-Hub-Signature-256` against the
+unmodified request body, records GitHub delivery IDs, and creates a durable scan
+job for the immutable commit SHA. Repeated deliveries and repeated repository /
+commit / `default` profile combinations do not create duplicate jobs. Webhook
+handling does not clone repositories or execute repository code. A worker
+places accepted jobs in the queue; scanner execution is not implemented yet.
+
+GitHub API rate limits return `429` and include a safe `Retry-After` value when
+GitHub supplies one. Revoked or expired tokens return `401`.
+
 Check service and migration status:
 
 ```powershell
