@@ -263,6 +263,43 @@ catalog synchronization daily by default. HTTP retries honor bounded
 refreshes and interval settings can be adjusted with the
 `SENTINEL_INTELLIGENCE_*` settings in `.env`.
 
+#### Contextual vulnerability risk
+
+Every normalized finding receives a persisted, deterministic risk assessment.
+The response includes its 0–100 score, risk band, model version, original
+scanner severity, contributing factors, missing inputs, evidence snapshot, and
+human-readable explanation. The assessment is a review-prioritization heuristic,
+not an exploitability verdict; missing or negative intelligence never marks a
+dependency safe. CISA KEV affects scoring only when its local result is fresh.
+EPSS likewise requires a timestamp within the configured maximum age.
+
+The default `sentinel-contextual-1.0` model is configured by
+`RiskScoringConfig` in `backend/app/risk/engine.py`:
+
+| Input | Default contribution |
+| --- | --- |
+| CVSS | CVSS / 10 × 50 |
+| Fresh EPSS | probability × 20 |
+| Fresh CISA KEV listing | +20 |
+| No fix reported | +8, only when explicitly known |
+| Runtime dependency | +3 |
+| Development dependency | -5 |
+| Direct dependency | +5 |
+| Internet-facing application | +10 |
+| Internal application | +4 |
+| Verified, current `NOT_AFFECTED` VEX | -35 |
+| Verified, current `AFFECTED` VEX | +5 |
+
+The score is bounded to 0–100. Bands are Critical (85+), High (65–84.9),
+Medium (40–64.9), Low (15–39.9), and Informational (below 15). Missing inputs
+are recorded rather than guessed. CycloneDX component scope and dependency
+edges supply scope/reachability when present; exposure, EPSS, explicit fix
+availability, and VEX can be supplied through the risk-context service. VEX
+evidence must be authenticated and validated by its caller before being marked
+verified; Sentinel does not currently expose a public endpoint that accepts
+unverified VEX statements. Recalculation runs after scan findings are created
+and after locally stored OSV/KEV enrichment changes.
+
 ```text
 POST /api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs
 GET  /api/v1/tenants/{tenant_id}/scan-jobs

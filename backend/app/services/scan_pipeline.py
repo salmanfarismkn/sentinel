@@ -169,6 +169,7 @@ def _persist_sbom(
                         version=component.version,
                         type=component.type,
                         purl=component.purl,
+                        scope=component.scope,
                         supplier=component.supplier,
                         licenses=component.licenses,
                         hashes=component.hashes,

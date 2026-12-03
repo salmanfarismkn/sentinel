@@ -14,6 +14,7 @@ from app.db.models import (
     ScanVulnerabilityFinding,
     VulnerabilityFindingStatus,
     VulnerabilityFindingIntelligence,
+    VulnerabilityRiskAssessment,
     VulnerabilityScan,
 )
 from app.db.session import get_db
@@ -21,6 +22,7 @@ from app.schemas.vulnerability import (
     VulnerabilityFindingListResponse,
     VulnerabilityFindingResponse,
     VulnerabilityIntelligenceResponse,
+    VulnerabilityRiskResponse,
     VulnerabilityScanResponse,
 )
 from app.services.sbom_artifacts import ArtifactStorageError, resolve_grype_artifact
@@ -114,15 +116,23 @@ def list_vulnerability_findings(
         )
     )
     intelligence_by_finding: dict[UUID, list[VulnerabilityFindingIntelligence]] = {}
+    risk_by_finding: dict[UUID, VulnerabilityRiskAssessment] = {}
     if findings:
+        finding_ids = [finding.id for finding in findings]
         for item in db.scalars(
             select(VulnerabilityFindingIntelligence).where(
-                VulnerabilityFindingIntelligence.finding_id.in_(
-                    [finding.id for finding in findings]
-                )
+                VulnerabilityFindingIntelligence.finding_id.in_(finding_ids)
             )
         ):
             intelligence_by_finding.setdefault(item.finding_id, []).append(item)
+        risk_by_finding = {
+            item.finding_id: item
+            for item in db.scalars(
+                select(VulnerabilityRiskAssessment).where(
+                    VulnerabilityRiskAssessment.finding_id.in_(finding_ids)
+                )
+            )
+        }
     return VulnerabilityFindingListResponse(
         scan=_scan_response(db, scan),
         total=total,
@@ -165,6 +175,24 @@ def list_vulnerability_findings(
                     )
                     for item in intelligence_by_finding.get(finding.id, [])
                 ],
+                risk=(
+                    VulnerabilityRiskResponse(
+                        score=risk_by_finding[finding.id].score,
+                        band=risk_by_finding[finding.id].band,
+                        model_version=risk_by_finding[finding.id].model_version,
+                        original_cvss_severity=(
+                            risk_by_finding[finding.id].original_cvss_severity
+                        ),
+                        factors=risk_by_finding[finding.id].factors,
+                        missing_inputs=risk_by_finding[finding.id].missing_inputs,
+                        vex_resolution=risk_by_finding[finding.id].vex_resolution,
+                        input_evidence=risk_by_finding[finding.id].input_evidence,
+                        explanation=risk_by_finding[finding.id].explanation,
+                        calculated_at=risk_by_finding[finding.id].calculated_at,
+                    )
+                    if finding.id in risk_by_finding
+                    else None
+                ),
             )
             for finding in findings
         ],

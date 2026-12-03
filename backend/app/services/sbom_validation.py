@@ -24,6 +24,7 @@ class NormalizedComponent:
     supplier: str | None
     licenses: list[str] = field(default_factory=list)
     hashes: list[dict[str, str]] = field(default_factory=list)
+    scope: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ def _component(value: Any) -> dict[str, Any]:
         "version": _optional_text(value.get("version"), limit=1024),
         "type": _required_text(value.get("type"), limit=64),
         "purl": purl,
+        "scope": _optional_text(value.get("scope"), limit=32),
         "supplier": _supplier(value.get("supplier")),
         "licenses": _license_names(value.get("licenses")),
         "hashes": _hashes(value.get("hashes")),
@@ -203,6 +205,7 @@ def normalize_sbom(
                 supplier=component["supplier"],
                 licenses=component["licenses"],
                 hashes=component["hashes"],
+                scope=component["scope"],
             )
             components_by_key[key] = normalized
         else:
@@ -211,6 +214,13 @@ def normalize_sbom(
                 normalized.bom_ref = component["bom_ref"]
             if normalized.supplier is None:
                 normalized.supplier = component["supplier"]
+            if normalized.scope is None:
+                normalized.scope = component["scope"]
+            elif (
+                component["scope"] is not None
+                and normalized.scope.casefold() != component["scope"].casefold()
+            ):
+                normalized.scope = "unknown"
             hashes = {
                 (item["algorithm"], item["value"])
                 for item in normalized.hashes + component["hashes"]

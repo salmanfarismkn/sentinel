@@ -62,6 +62,7 @@ def package_component(
     return {
         "bom-ref": reference,
         "type": "library",
+        "scope": "required",
         "name": "requests",
         "version": "2.32.3",
         "purl": purl,
@@ -86,6 +87,7 @@ def test_normalize_valid_cyclonedx_components_and_dependency_edges() -> None:
     assert len(normalized.components) == 2
     package = next(component for component in normalized.components if component.purl)
     assert package.name == "requests"
+    assert package.scope == "required"
     assert package.supplier == "Python Packaging Authority"
     assert package.licenses == ["Apache-2.0"]
     assert package.hashes == [{"algorithm": "SHA-256", "value": "abc123"}]

@@ -25,6 +25,7 @@ from app.db.models import (
     Tenant,
     User,
     VulnerabilityFindingStatus,
+    VulnerabilityRiskAssessment,
     VulnerabilityScan,
     VulnerabilityScanState,
 )
@@ -40,6 +41,7 @@ from app.services.vulnerability_normalization import (
     normalize_grype_output,
     normalize_vulnerability_id,
 )
+from app.services.vulnerability_risk import update_finding_risk_context
 from app.services.scan_execution import ScanJobSnapshot
 
 
@@ -531,6 +533,14 @@ def test_vulnerability_scan_is_idempotent_and_raw_output_is_downloadable(
         assert scan.state == VulnerabilityScanState.COMPLETED
         assert finding is not None
         assert finding.status == VulnerabilityFindingStatus.NEW
+        risk = db.scalar(
+            select(VulnerabilityRiskAssessment).where(
+                VulnerabilityRiskAssessment.finding_id == finding.id
+            )
+        )
+        assert risk is not None
+        assert risk.model_version == "sentinel-contextual-1.0"
+        assert "cvss" in {factor["key"] for factor in risk.factors}
         access_token, _ = issue_access_token(user_id)
     headers = {"Authorization": f"Bearer {access_token}"}
     base = f"/api/v1/tenants/{tenant_id}/scan-jobs/{job.id}/vulnerabilities"
@@ -538,9 +548,37 @@ def test_vulnerability_scan_is_idempotent_and_raw_output_is_downloadable(
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["findings"][0]["vulnerability_id"] == "CVE-2024-12345"
+    initial_risk = response.json()["findings"][0]["risk"]
+    assert initial_risk["model_version"] == "sentinel-contextual-1.0"
+    assert initial_risk["explanation"]
     enrichment = response.json()["findings"][0]["intelligence"]
     assert {item["provider"] for item in enrichment} == {"OSV", "CISA_KEV"}
     assert all(item["status"] == IntelligenceFindingStatus.NOT_QUERIED for item in enrichment)
+
+    with Session(database_engine) as db:
+        finding = db.scalar(
+            select(ScanVulnerabilityFinding).where(
+                ScanVulnerabilityFinding.vulnerability_scan_id == first_id
+            )
+        )
+        assert finding is not None
+        updated_risk = update_finding_risk_context(
+            db,
+            finding.id,
+            epss_probability=0.9,
+            epss_checked_at=datetime.now(timezone.utc),
+            epss_source="https://epss.example.test",
+            fix_available=False,
+            application_exposure="internal",
+        )
+        db.commit()
+        assert updated_risk.score > initial_risk["score"]
+        assert updated_risk.input_evidence["epss_source"] == "https://epss.example.test"
+    updated_response = client.get(base, headers=headers)
+    assert updated_response.status_code == 200
+    refreshed_risk = updated_response.json()["findings"][0]["risk"]
+    assert refreshed_risk["score"] > initial_risk["score"]
+    assert refreshed_risk["input_evidence"]["epss_probability"] == 0.9
     raw_response = client.get(f"{base}/raw", headers=headers)
     assert raw_response.status_code == 200
     assert raw_response.content == output

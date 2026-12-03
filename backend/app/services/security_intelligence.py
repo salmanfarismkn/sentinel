@@ -221,8 +221,6 @@ def _save_osv_documents(
             existing.source_url = document.source_url
             existing.fetched_at = document.fetched_at
         db.commit()
-
-
 def _fetch_osv_documents(
     references: dict[str, str | None],
     *,
@@ -1157,3 +1155,10 @@ def _enrich_scan_from_local_intelligence(
                 stale=kev_stale,
             )
         db.commit()
+    from app.services.vulnerability_risk import recalculate_scan_risk_assessments
+
+    recalculate_scan_risk_assessments(
+        scan_id,
+        session_factory=session_factory,
+        assessed_at=now,
+    )

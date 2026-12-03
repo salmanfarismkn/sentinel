@@ -14,6 +14,7 @@ from app.db.models.repository import (
     RepositoryStatus,
     RepositoryVisibility,
 )
+from app.db.models.risk import VulnerabilityRiskAssessment, VulnerabilityRiskContext
 from app.db.models.scan_job import (
     ScanJob,
     ScanJobOutbox,
@@ -87,4 +88,6 @@ __all__ = [
     "VulnerabilityScan",
     "VulnerabilityScanState",
     "VulnerabilityFindingIntelligence",
+    "VulnerabilityRiskAssessment",
+    "VulnerabilityRiskContext",
 ]
