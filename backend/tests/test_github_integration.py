@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -325,7 +326,7 @@ def test_webhook_fans_out_to_each_tenant_associated_with_github_repository(
     database_engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    create_tenant_repository(database_engine)
+    _, first_tenant_id, _, _ = create_tenant_repository(database_engine)
     with Session(database_engine) as db:
         second_tenant = Tenant(name="Second tenant")
         db.add(second_tenant)
@@ -365,10 +366,34 @@ def test_webhook_fans_out_to_each_tenant_associated_with_github_repository(
     with Session(database_engine) as db:
         jobs = list(db.scalars(select(ScanJob).order_by(ScanJob.tenant_id)))
         assert len(jobs) == 2
-        assert {job.tenant_id for job in jobs} == {
-            jobs[0].tenant_id,
-            second_tenant_id,
-        }
+        assert {job.tenant_id for job in jobs} == {first_tenant_id, second_tenant_id}
+
+
+def test_scan_job_database_constraint_rejects_duplicate_repository_commit_profile(
+    client: TestClient,
+    database_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, tenant_id, repository_id, _ = create_tenant_repository(database_engine)
+    from app.integrations.github import routes
+
+    monkeypatch.setattr(routes, "enqueue_scan_job", lambda _job_id: None)
+    response = post_webhook(client, delivery_id="delivery-db-constraint", payload=push_payload())
+    assert response.status_code == 202
+    with Session(database_engine) as db:
+        db.add(
+            ScanJob(
+                tenant_id=tenant_id,
+                repository_id=repository_id,
+                commit_sha=COMMIT_A,
+                branch="duplicate-branch",
+                scan_profile="default",
+                source_event="push",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
 
 
 def test_github_token_is_encrypted_and_repository_metadata_is_synchronized(

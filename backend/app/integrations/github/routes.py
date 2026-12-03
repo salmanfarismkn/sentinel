@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import re
+from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import ADMIN_ROLES, get_current_user, require_tenant_roles
 from app.core import config
@@ -43,6 +45,7 @@ from app.integrations.github.schemas import (
 from app.integrations.github.webhooks import (
     InvalidWebhookPayload,
     UnsupportedGitHubEvent,
+    WebhookResult,
     parse_scan_target,
     receive_webhook,
 )
@@ -54,6 +57,7 @@ logger = get_logger(__name__)
 router = APIRouter(tags=["github"])
 _SIGNATURE_PATTERN = re.compile(r"^sha256=[0-9a-fA-F]{64}$")
 _SUPPORTED_EVENTS = {"push", "pull_request"}
+_MAX_WEBHOOK_BODY_BYTES = 5_000_000
 
 
 def _raise_github_api_error(error: GitHubAPIError) -> None:
@@ -88,6 +92,47 @@ def _raise_github_api_error(error: GitHubAPIError) -> None:
         status_code=status.HTTP_502_BAD_GATEWAY,
         detail="GitHub API is unavailable",
     ) from error
+
+
+async def _read_webhook_body(request: Request) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > _MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Webhook payload too large",
+            )
+    return bytes(body)
+
+
+def _dispatch_pending_jobs(
+    db: Session,
+    *,
+    result: WebhookResult,
+    enqueuer: Callable[[UUID], None],
+) -> None:
+    if not result.dispatch_pending:
+        return
+    for scan_job_id in result.scan_job_ids:
+        job_is_pending = db.scalar(
+            select(ScanJob.id).where(
+                ScanJob.id == scan_job_id,
+                ScanJob.state == ScanJobState.PENDING,
+            )
+        )
+        if job_is_pending is None:
+            continue
+        enqueuer(scan_job_id)
+        db.execute(
+            update(ScanJob)
+            .where(
+                ScanJob.id == scan_job_id,
+                ScanJob.state == ScanJobState.PENDING,
+            )
+            .values(state=ScanJobState.ENQUEUED)
+        )
+        db.commit()
 
 
 @router.post(
@@ -268,11 +313,13 @@ async def receive_github_webhook(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
 
     content_length = request.headers.get("content-length")
-    if content_length is not None and content_length.isdigit() and int(content_length) > 5_000_000:
+    if (
+        content_length is not None
+        and content_length.isdigit()
+        and int(content_length) > _MAX_WEBHOOK_BODY_BYTES
+    ):
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Webhook payload too large")
-    raw_body = await request.body()
-    if len(raw_body) > 5_000_000:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Webhook payload too large")
+    raw_body = await _read_webhook_body(request)
 
     expected_signature = "sha256=" + hmac.new(
         secret.get_secret_value().encode("utf-8"),
@@ -293,45 +340,30 @@ async def receive_github_webhook(
     except InvalidWebhookPayload as error:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid GitHub webhook payload") from error
 
-    result = receive_webhook(
+    result = await run_in_threadpool(
+        receive_webhook,
         db,
         delivery_id=delivery_id.strip(),
         event_type=event_type,
         target=target,
     )
-    if result.dispatch_pending:
-        for scan_job_id in result.scan_job_ids:
-            job_is_pending = db.scalar(
-                select(ScanJob.id).where(
-                    ScanJob.id == scan_job_id,
-                    ScanJob.state == ScanJobState.PENDING,
-                )
-            )
-            if job_is_pending is None:
-                continue
-            try:
-                enqueue_scan_job(scan_job_id)
-            except (RedisError, OSError) as error:
-                logger.warning(
-                    "github_scan_job_enqueue_failed",
-                    delivery_id=result.delivery_id,
-                    scan_job_id=str(scan_job_id),
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Scan job queue is temporarily unavailable",
-                    headers={"Retry-After": "5"},
-                ) from error
-
-            db.execute(
-                update(ScanJob)
-                .where(
-                    ScanJob.id == scan_job_id,
-                    ScanJob.state == ScanJobState.PENDING,
-                )
-                .values(state=ScanJobState.ENQUEUED)
-            )
-            db.commit()
+    try:
+        await run_in_threadpool(
+            _dispatch_pending_jobs,
+            db,
+            result=result,
+            enqueuer=enqueue_scan_job,
+        )
+    except (RedisError, OSError) as error:
+        logger.warning(
+            "github_scan_job_enqueue_failed",
+            delivery_id=result.delivery_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Scan job queue is temporarily unavailable",
+            headers={"Retry-After": "5"},
+        ) from error
 
     return GitHubWebhookResponse(
         delivery_id=result.delivery_id,
