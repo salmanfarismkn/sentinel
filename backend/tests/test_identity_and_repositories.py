@@ -204,6 +204,11 @@ def test_cross_tenant_access_and_body_tenant_id_are_denied(client: TestClient) -
     )
     assert foreign_response.status_code == 201
     foreign_repo = foreign_response.json()
+    own_tenant_idor = client.get(
+        f"/api/v1/tenants/{tenant_a}/repositories/{foreign_repo['id']}",
+        headers=headers_a,
+    )
+    assert own_tenant_idor.status_code == 404
 
     for method, path, kwargs in [
         ("get", f"/api/v1/tenants/{tenant_b}/repositories", {}),
@@ -310,3 +315,58 @@ def test_database_constraints_reject_duplicate_memberships_and_invalid_roles(
             db.execute(text("UPDATE memberships SET role = 'SUPERUSER'"))
             db.commit()
         db.rollback()
+
+
+def test_membership_role_changes_preserve_an_owner_and_are_tenant_scoped(
+    client: TestClient,
+) -> None:
+    register(client, "first-owner@example.com")
+    first_owner_headers = authenticate(client, "first-owner@example.com")
+    tenant_id = create_tenant(client, first_owner_headers)
+    first_owner_membership = client.get(
+        f"/api/v1/tenants/{tenant_id}/memberships",
+        headers=first_owner_headers,
+    ).json()[0]
+
+    register(client, "second-owner@example.com")
+    second_owner_headers = authenticate(client, "second-owner@example.com")
+    second_owner = client.post(
+        f"/api/v1/tenants/{tenant_id}/memberships",
+        headers=first_owner_headers,
+        json={"email": "second-owner@example.com", "role": "OWNER"},
+    )
+    assert second_owner.status_code == 201
+    second_owner_membership_id = second_owner.json()["id"]
+
+    demoted = client.patch(
+        f"/api/v1/tenants/{tenant_id}/memberships/{first_owner_membership['id']}",
+        headers=first_owner_headers,
+        json={"role": "ADMIN"},
+    )
+    assert demoted.status_code == 200
+    assert demoted.json()["role"] == "ADMIN"
+
+    last_owner_demote = client.patch(
+        f"/api/v1/tenants/{tenant_id}/memberships/{second_owner_membership_id}",
+        headers=second_owner_headers,
+        json={"role": "VIEWER"},
+    )
+    assert last_owner_demote.status_code == 409
+    last_owner_remove = client.delete(
+        f"/api/v1/tenants/{tenant_id}/memberships/{second_owner_membership_id}",
+        headers=second_owner_headers,
+    )
+    assert last_owner_remove.status_code == 409
+
+    admin_cannot_change_owner = client.patch(
+        f"/api/v1/tenants/{tenant_id}/memberships/{second_owner_membership_id}",
+        headers=first_owner_headers,
+        json={"role": "ADMIN"},
+    )
+    assert admin_cannot_change_owner.status_code == 403
+    other_tenant_id = create_tenant(client, second_owner_headers, "Other tenant")
+    wrong_tenant_membership = client.delete(
+        f"/api/v1/tenants/{other_tenant_id}/memberships/{second_owner_membership_id}",
+        headers=second_owner_headers,
+    )
+    assert wrong_tenant_membership.status_code == 404

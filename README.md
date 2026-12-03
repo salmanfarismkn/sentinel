@@ -56,6 +56,8 @@ POST /api/v1/tenants
 GET  /api/v1/tenants
 POST /api/v1/tenants/{tenant_id}/memberships
 GET  /api/v1/tenants/{tenant_id}/memberships
+PATCH /api/v1/tenants/{tenant_id}/memberships/{membership_id}
+DELETE /api/v1/tenants/{tenant_id}/memberships/{membership_id}
 POST /api/v1/tenants/{tenant_id}/repositories
 GET  /api/v1/tenants/{tenant_id}/repositories
 GET  /api/v1/tenants/{tenant_id}/repositories/{repository_id}
@@ -106,9 +108,22 @@ python -m pytest
 Pop-Location
 ```
 
-For local backend execution, set `SENTINEL_DATABASE_URL` and
-`SENTINEL_REDIS_URL` to services reachable from the host (for example,
-`localhost` if PostgreSQL and Redis are port-forwarded). Then run:
+The default test suite uses an isolated in-memory SQLite database. To run the
+same API and database-constraint tests against PostgreSQL, create a dedicated
+test database first; the test fixture creates and drops its tables:
+
+```powershell
+docker compose exec -T postgres createdb -U sentinel sentinel_test
+$env:SENTINEL_TEST_DATABASE_URL = "postgresql+psycopg://sentinel:sentinel-local-only@localhost:5432/sentinel_test"
+Push-Location backend
+python -m pytest
+Pop-Location
+Remove-Item Env:\SENTINEL_TEST_DATABASE_URL
+```
+
+For local backend execution, set `SENTINEL_DATABASE_URL`, `SENTINEL_REDIS_URL`,
+and `SENTINEL_JWT_SECRET_KEY` to values reachable/configured from the host (for
+example, `localhost` if PostgreSQL and Redis are port-forwarded). Then run:
 
 ```powershell
 Push-Location backend

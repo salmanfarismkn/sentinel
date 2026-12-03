@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -93,5 +94,5 @@ class AuditEventResponse(APIModel):
     action: str
     resource_type: str
     resource_id: str | None
-    event_metadata: dict
+    event_metadata: dict[str, Any]
     created_at: datetime

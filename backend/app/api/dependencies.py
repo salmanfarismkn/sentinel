@@ -5,6 +5,7 @@ from uuid import UUID
 import jwt
 from fastapi import Depends, HTTPException, Path, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Membership, Role, User
@@ -60,10 +61,19 @@ def get_tenant_membership(
 def require_tenant_roles(*roles: Role) -> Callable[..., Membership]:
     def dependency(
         membership: Annotated[Membership, Depends(get_tenant_membership)],
+        db: Annotated[Session, Depends(get_db)],
     ) -> Membership:
-        if membership.role not in roles:
+        locked_membership = db.scalar(
+            select(Membership)
+            .where(Membership.id == membership.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked_membership is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+        if locked_membership.role not in roles:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient role")
-        return membership
+        return locked_membership
 
     return dependency
 

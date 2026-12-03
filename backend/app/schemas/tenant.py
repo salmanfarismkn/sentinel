@@ -35,6 +35,10 @@ class MembershipCreateRequest(APIModel):
         return str(value).strip().lower()
 
 
+class MembershipUpdateRequest(APIModel):
+    role: Role
+
+
 class MembershipResponse(APIModel):
     id: UUID
     tenant_id: UUID
