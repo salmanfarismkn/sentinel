@@ -9,6 +9,7 @@ PyJWT==2.10.1
 psycopg[binary]==3.2.6
 pydantic==2.10.6
 pydantic-settings==2.8.1
+packaging==25.0
 redis==5.2.1
 SQLAlchemy==2.0.40
 structlog==25.1.0

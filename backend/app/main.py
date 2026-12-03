@@ -4,6 +4,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 
 from app.api.routes.auth import router as auth_router
+from app.api.routes.dependency_history import router as dependency_history_router
 from app.api.routes.health import router as health_router
 from app.api.routes.repositories import router as repositories_router
 from app.api.routes.scan_jobs import router as scan_jobs_router
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
     application.include_router(repositories_router)
     application.include_router(scan_jobs_router)
     application.include_router(sboms_router)
+    application.include_router(dependency_history_router)
     return application
 
 

@@ -22,6 +22,7 @@ from app.integrations.github.credentials import (
 )
 from app.scanners.adapters.git import GitCheckoutAdapter
 from app.scanners.adapters.syft import SyftAdapter
+from app.services.dependency_analysis import create_dependency_comparison
 from app.services.sbom_artifacts import (
     ArtifactStorageError,
     delete_sbom_artifact,
@@ -113,7 +114,7 @@ def _persist_sbom(
     job: ScanJobSnapshot,
     content: bytes,
     normalized: NormalizedSBOM,
-) -> None:
+) -> UUID:
     try:
         artifact_key, sha256, artifact_created = store_sbom_artifact(
             tenant_id=job.tenant_id,
@@ -125,12 +126,13 @@ def _persist_sbom(
         raise SBOMPersistenceError from error
 
     previous_artifact_key: str | None = None
+    persisted_sbom_id: UUID | None = None
     try:
         with context.session_factory() as db:
             existing = db.scalar(select(ScanSBOM).where(ScanSBOM.scan_job_id == job.id))
             if existing is not None and existing.sha256 == sha256:
                 db.rollback()
-                return
+                return existing.id
 
             if existing is not None:
                 previous_artifact_key = existing.artifact_key
@@ -184,6 +186,7 @@ def _persist_sbom(
                     for source_ref, target_ref in normalized.dependencies
                 ]
             )
+            persisted_sbom_id = sbom.id
             db.commit()
     except SQLAlchemyError as error:
         if artifact_created:
@@ -198,6 +201,9 @@ def _persist_sbom(
             delete_sbom_artifact(previous_artifact_key)
         except ArtifactStorageError:
             logger.error("sbom_orphan_artifact_cleanup_failed", scan_job_id=str(job.id))
+    if persisted_sbom_id is None:
+        raise SBOMPersistenceError
+    return persisted_sbom_id
 
 
 def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> None:
@@ -226,6 +232,8 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
 
     context.run_stage("checkout", checkout)
 
+    sbom_ids: list[UUID] = []
+
     def generate_and_persist(_: Path) -> None:
         content = SyftAdapter().generate(
             repository_path=repository_path[0],
@@ -236,11 +244,21 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
             max_components=settings.scan_max_sbom_components,
             max_dependencies=settings.scan_max_sbom_dependencies,
         )
-        _persist_sbom(
-            context=context,
-            job=job,
-            content=content,
-            normalized=normalized,
+        sbom_ids.append(
+            _persist_sbom(
+                context=context,
+                job=job,
+                content=content,
+                normalized=normalized,
+            )
         )
 
     context.run_stage("sbom", generate_and_persist)
+    if sbom_ids:
+        context.run_stage(
+            "dependency_analysis",
+            lambda _: create_dependency_comparison(
+                sbom_ids[0],
+                session_factory=context.session_factory,
+            ),
+        )

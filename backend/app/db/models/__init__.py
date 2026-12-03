@@ -21,11 +21,19 @@ from app.db.models.scan_job import (
     ScanJobStageState,
     ScanJobState,
 )
-from app.db.models.sbom import ScanSBOM, ScanSBOMComponent, ScanSBOMDependency
+from app.db.models.sbom import (
+    DependencyChangeClassification,
+    ScanDependencyChange,
+    ScanSBOM,
+    ScanSBOMComparison,
+    ScanSBOMComponent,
+    ScanSBOMDependency,
+)
 
 __all__ = [
     "AuditEvent",
     "Base",
+    "DependencyChangeClassification",
     "GitHubConnection",
     "GitHubCredentialType",
     "GitHubDeliveryScanJob",
@@ -43,8 +51,10 @@ __all__ = [
     "ScanJobStageState",
     "ScanJobState",
     "ScanSBOM",
+    "ScanSBOMComparison",
     "ScanSBOMComponent",
     "ScanSBOMDependency",
+    "ScanDependencyChange",
     "Tenant",
     "User",
 ]

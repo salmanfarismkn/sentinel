@@ -72,6 +72,7 @@ def get_or_create_scan_job(
         scan_profile=scan_profile,
         source_event=source_event,
         pull_request_number=pull_request_number,
+        created_at=utc_now(),
         state=ScanJobState.QUEUED,
         max_attempts=settings.scan_job_max_attempts,
         queued_at=utc_now(),

@@ -31,7 +31,14 @@ from app.services.scan_execution import process_scan_job
 COMMIT = "e" * 40
 
 
-def create_scan_job(client, database_engine, *, role: Role = Role.OWNER):
+def create_scan_job(
+    client,
+    database_engine,
+    *,
+    role: Role = Role.OWNER,
+    commit_sha: str = COMMIT,
+    branch: str = "main",
+):
     with Session(database_engine) as db:
         user = User(
             email=f"sbom-{uuid.uuid4()}@example.com",
@@ -64,7 +71,7 @@ def create_scan_job(client, database_engine, *, role: Role = Role.OWNER):
     response = client.post(
         f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs",
         headers=headers,
-        json={"commit_sha": COMMIT, "branch": "main"},
+        json={"commit_sha": commit_sha, "branch": branch},
     )
     assert response.status_code == 201, response.text
     with Session(database_engine) as db:
@@ -92,7 +99,7 @@ def session_factory(database_engine):
     return sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
 
 
-def make_sbom(*, include_components: bool = True) -> bytes:
+def make_sbom(*, include_components: bool = True, request_version: str = "2.32.3") -> bytes:
     components: list[dict[str, object]] = []
     dependencies: list[dict[str, object]] = []
     if include_components:
@@ -101,8 +108,8 @@ def make_sbom(*, include_components: bool = True) -> bytes:
                 "bom-ref": "requests-ref",
                 "type": "library",
                 "name": "requests",
-                "version": "2.32.3",
-                "purl": "pkg:pypi/requests@2.32.3",
+                "version": request_version,
+                "purl": f"pkg:pypi/requests@{request_version}",
                 "supplier": {"name": "Python Packaging Authority"},
                 "licenses": [{"license": {"id": "Apache-2.0"}}],
                 "hashes": [{"alg": "SHA-256", "content": "abc123"}],
@@ -278,6 +285,94 @@ def test_empty_repository_scan_persists_a_real_empty_sbom(
     assert result.status_code == 200
     assert result.json()["total"] == 0
     assert result.json()["components"] == []
+
+
+def test_dependency_history_compares_consecutive_commits_and_is_tenant_scoped(
+    client,
+    database_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = get_settings()
+    configure_storage(settings, tmp_path)
+    (
+        first_job,
+        _user_id,
+        tenant_id,
+        repository_id,
+        external_id,
+        headers,
+    ) = create_scan_job(client, database_engine)
+    install_pipeline_fakes(monkeypatch, external_id)
+    monkeypatch.setattr(FakeSyftAdapter, "content", make_sbom(request_version="2.32.3"))
+    process_scan_job(first_job, session_factory=session_factory(database_engine))
+
+    next_commit = "f" * 40
+    response = client.post(
+        f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs",
+        headers=headers,
+        json={"commit_sha": next_commit, "branch": "main"},
+    )
+    assert response.status_code == 201, response.text
+    third_commit = "1" * 40
+    third_response = client.post(
+        f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs",
+        headers=headers,
+        json={"commit_sha": third_commit, "branch": "main"},
+    )
+    assert third_response.status_code == 201, third_response.text
+    monkeypatch.setattr(FakeSyftAdapter, "content", make_sbom(request_version="2.32.5"))
+    process_scan_job(
+        uuid.UUID(third_response.json()["id"]),
+        session_factory=session_factory(database_engine),
+    )
+    monkeypatch.setattr(FakeSyftAdapter, "content", make_sbom(request_version="2.32.4"))
+    process_scan_job(
+        uuid.UUID(response.json()["id"]),
+        session_factory=session_factory(database_engine),
+    )
+    fourth_commit = "2" * 40
+    fourth_response = client.post(
+        f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs",
+        headers=headers,
+        json={"commit_sha": fourth_commit, "branch": "main"},
+    )
+    assert fourth_response.status_code == 201, fourth_response.text
+    monkeypatch.setattr(FakeSyftAdapter, "content", make_sbom(request_version="2.32.5"))
+    process_scan_job(
+        uuid.UUID(fourth_response.json()["id"]),
+        session_factory=session_factory(database_engine),
+    )
+
+    history = client.get(
+        f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/dependency-history",
+        headers=headers,
+    )
+    assert history.status_code == 200, history.text
+    assert history.json()["total"] == 2
+    assert history.json()["comparison_total"] == 3
+    assert any(summary["change_count"] == 0 for summary in history.json()["comparisons"])
+    changes_by_commit = {
+        (change["previous_commit_sha"], change["current_commit_sha"]): change
+        for change in history.json()["changes"]
+    }
+    assert set(changes_by_commit) == {
+        (COMMIT, next_commit),
+        (next_commit, third_commit),
+    }
+    assert all(change["branch"] == "main" for change in changes_by_commit.values())
+    assert all(change["change_kind"] == "version_upgrade" for change in changes_by_commit.values())
+    assert all(change["classification"] == "VERSION_CHANGE" for change in changes_by_commit.values())
+
+    _other_job, _other_user, other_tenant, _other_repo, _id, other_headers = create_scan_job(
+        client,
+        database_engine,
+    )
+    denied = client.get(
+        f"/api/v1/tenants/{other_tenant}/repositories/{repository_id}/dependency-history",
+        headers=other_headers,
+    )
+    assert denied.status_code == 404
 
 
 def test_syft_failure_records_stage_error_and_cleans_workspace(

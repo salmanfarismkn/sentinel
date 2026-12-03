@@ -157,6 +157,38 @@ require an authenticated tenant member. The raw artifact is returned as
 CycloneDX JSON; list endpoints expose normalized metadata with bounded
 pagination.
 
+### Dependency change analysis
+
+After an SBOM is persisted, Sentinel compares it with the adjacent available
+SBOMs for the same repository, branch, and scan profile, ordered by immutable
+scan-job creation time. If scans finish out of order, it repairs the neighboring
+comparisons when the missing SBOM arrives. The first scanned commit on a branch
+has no comparison.
+PURLs are matched by ecosystem-aware package identity with version excluded;
+without a PURL, matching requires a unique typed name and supporting supplier
+or version metadata. Ambiguous identities are recorded as
+`INSUFFICIENT_METADATA`, rather than guessed from a package name alone.
+
+The comparison records additions (including direct/transitive reachability),
+removals, version direction where the ecosystem's version format can be
+ordered, package-to-package relationship changes, comparable hash changes,
+supplier changes, and source-location qualifier changes when both PURLs provide
+that evidence. Version changes are not malware verdicts. Explainable anomaly
+indicators are stored separately from malware findings; dependency additions,
+downgrades, prereleases, identity changes, changed hashes/suppliers, and source
+changes are review signals that can include benign changes. No malicious-package
+intelligence source is configured yet, so Sentinel does not fabricate
+intelligence matches.
+
+```text
+GET /api/v1/tenants/{tenant_id}/repositories/{repository_id}/dependency-history?branch=main&limit=100&offset=0
+```
+
+The history endpoint is tenant-membership protected, optionally filters by
+branch, and returns paginated comparison summaries (including comparisons with
+no changes) alongside normalized change records with both commit SHAs and
+structured indicator explanations.
+
 ```text
 POST /api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs
 GET  /api/v1/tenants/{tenant_id}/scan-jobs
