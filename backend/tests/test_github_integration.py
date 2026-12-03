@@ -320,6 +320,57 @@ def test_deleted_branch_and_non_triggering_pull_request_are_recorded_without_job
         assert db.scalar(select(func.count()).select_from(GitHubWebhookDelivery)) == 2
 
 
+def test_webhook_fans_out_to_each_tenant_associated_with_github_repository(
+    client: TestClient,
+    database_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create_tenant_repository(database_engine)
+    with Session(database_engine) as db:
+        second_tenant = Tenant(name="Second tenant")
+        db.add(second_tenant)
+        db.flush()
+        db.add(
+            Repository(
+                tenant_id=second_tenant.id,
+                provider=RepositoryProvider.GITHUB,
+                external_repository_id="98765",
+                full_name="acme/service",
+                clone_url="https://github.com/acme/service.git",
+                default_branch="main",
+                visibility=RepositoryVisibility.PRIVATE,
+                status=RepositoryStatus.ACTIVE,
+            )
+        )
+        db.commit()
+        second_tenant_id = second_tenant.id
+
+    queued: list[uuid.UUID] = []
+    from app.integrations.github import routes
+
+    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
+    first = post_webhook(client, delivery_id="delivery-multi-tenant", payload=push_payload())
+    assert first.status_code == 202, first.text
+    result = first.json()
+    assert result["accepted"] is True
+    assert len(result["scan_job_ids"]) == 2
+    assert result["scan_job_id"] == result["scan_job_ids"][0]
+    assert len(queued) == 2
+
+    replay = post_webhook(client, delivery_id="delivery-multi-tenant", payload=push_payload())
+    assert replay.status_code == 202
+    assert replay.json()["scan_job_ids"] == result["scan_job_ids"]
+    assert len(queued) == 2
+
+    with Session(database_engine) as db:
+        jobs = list(db.scalars(select(ScanJob).order_by(ScanJob.tenant_id)))
+        assert len(jobs) == 2
+        assert {job.tenant_id for job in jobs} == {
+            jobs[0].tenant_id,
+            second_tenant_id,
+        }
+
+
 def test_github_token_is_encrypted_and_repository_metadata_is_synchronized(
     client: TestClient,
     database_engine,

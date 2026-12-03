@@ -90,7 +90,9 @@ In the GitHub repository webhook settings, configure
 and **Pull requests**. Sentinel verifies `X-Hub-Signature-256` against the
 unmodified request body, records GitHub delivery IDs, and creates a durable scan
 job for the immutable commit SHA. Repeated deliveries and repeated repository /
-commit / `default` profile combinations do not create duplicate jobs. Webhook
+commit / `default` profile combinations do not create duplicate jobs. When a
+GitHub repository is associated with more than one tenant, one tenant-scoped
+job is queued for each association. Webhook
 handling does not clone repositories or execute repository code. A worker
 places accepted jobs in the queue; scanner execution is not implemented yet.
 

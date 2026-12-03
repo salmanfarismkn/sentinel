@@ -193,26 +193,23 @@ def receive_webhook(
             )
         )
     for repository in repositories:
-        if scan_jobs:
-            record_audit_event(
-                db,
-                tenant_id=repository.tenant_id,
-                actor_user_id=None,
-                action="github.webhook_received",
-                resource_type="github_webhook_delivery",
-                resource_id=delivery_id,
-                event_metadata={
-                    "event_type": event_type,
-                    "state": state.value,
-                    "scan_job_id": str(
-                        next(
-                            job.id
-                            for job in scan_jobs
-                            if job.repository_id == repository.id
-                        )
-                    ),
-                },
-            )
+        scan_job = next(
+            (job for job in scan_jobs if job.repository_id == repository.id),
+            None,
+        )
+        record_audit_event(
+            db,
+            tenant_id=repository.tenant_id,
+            actor_user_id=None,
+            action="github.webhook_received",
+            resource_type="github_webhook_delivery",
+            resource_id=delivery_id,
+            event_metadata={
+                "event_type": event_type,
+                "state": state.value,
+                "scan_job_id": str(scan_job.id) if scan_job is not None else None,
+            },
+        )
     try:
         db.commit()
     except IntegrityError:
@@ -250,6 +247,8 @@ def _delivery_scan_job_ids(
         )
     )
     if job_ids or delivery.scan_job_id is None:
+        if delivery.scan_job_id is not None and job_ids and job_ids[0] != delivery.scan_job_id:
+            return (delivery.scan_job_id, *(job_id for job_id in job_ids if job_id != delivery.scan_job_id))
         return job_ids
     return (delivery.scan_job_id,)
 

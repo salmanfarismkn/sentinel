@@ -135,9 +135,22 @@ def upgrade() -> None:
         "github_webhook_deliveries",
         ["received_at"],
     )
+    op.create_table(
+        "github_delivery_scan_jobs",
+        sa.Column("delivery_id", sa.String(length=128), nullable=False),
+        sa.Column("scan_job_id", sa.Uuid(as_uuid=True), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["delivery_id"],
+            ["github_webhook_deliveries.delivery_id"],
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(["scan_job_id"], ["scan_jobs.id"], ondelete="CASCADE"),
+        sa.PrimaryKeyConstraint("delivery_id", "scan_job_id"),
+    )
 
 
 def downgrade() -> None:
+    op.drop_table("github_delivery_scan_jobs")
     op.drop_index("ix_github_webhook_deliveries_received_at", table_name="github_webhook_deliveries")
     op.drop_table("github_webhook_deliveries")
     op.drop_index("ix_scan_jobs_repository_id", table_name="scan_jobs")
