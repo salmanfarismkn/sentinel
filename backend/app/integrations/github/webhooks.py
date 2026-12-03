@@ -17,10 +17,10 @@ from app.db.models import (
     RepositoryProvider,
     RepositoryStatus,
     ScanJob,
-    ScanJobState,
 )
 from app.db.models.scan_job import DEFAULT_SCAN_PROFILE
 from app.repositories.audit import record_audit_event
+from app.services.scan_jobs import get_or_create_scan_job
 
 _COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _PULL_REQUEST_ACTIONS = {"opened", "reopened", "synchronize"}
@@ -40,7 +40,6 @@ class WebhookResult:
     accepted: bool
     duplicate: bool
     scan_job_ids: tuple[uuid.UUID, ...]
-    dispatch_pending: bool
 
     @property
     def scan_job_id(self) -> uuid.UUID | None:
@@ -147,7 +146,6 @@ def receive_webhook(
             accepted=existing.state == GitHubWebhookDeliveryState.ACCEPTED,
             duplicate=True,
             scan_job_ids=job_ids,
-            dispatch_pending=_has_pending_jobs(db, job_ids),
         )
 
     repositories = list(db.scalars(
@@ -162,13 +160,14 @@ def receive_webhook(
 
     if target.commit_sha is not None and target.branch is not None:
         for repository in repositories:
-            scan_job = _get_or_create_scan_job(
+            scan_job, _ = get_or_create_scan_job(
                 db,
                 repository=repository,
                 commit_sha=target.commit_sha,
                 branch=target.branch,
-                event_type=event_type,
+                scan_profile=DEFAULT_SCAN_PROFILE,
                 pull_request_number=target.pull_request_number,
+                source_event=event_type,
             )
             scan_jobs.append(scan_job)
         if scan_jobs:
@@ -223,7 +222,6 @@ def receive_webhook(
             accepted=existing.state == GitHubWebhookDeliveryState.ACCEPTED,
             duplicate=True,
             scan_job_ids=job_ids,
-            dispatch_pending=_has_pending_jobs(db, job_ids),
         )
 
     return WebhookResult(
@@ -231,7 +229,6 @@ def receive_webhook(
         accepted=bool(scan_jobs),
         duplicate=False,
         scan_job_ids=tuple(job.id for job in scan_jobs),
-        dispatch_pending=any(job.state == ScanJobState.PENDING for job in scan_jobs),
     )
 
 
@@ -253,52 +250,3 @@ def _delivery_scan_job_ids(
     return (delivery.scan_job_id,)
 
 
-def _has_pending_jobs(db: Session, job_ids: tuple[uuid.UUID, ...]) -> bool:
-    if not job_ids:
-        return False
-    return db.scalar(
-        select(ScanJob.id).where(
-            ScanJob.id.in_(job_ids),
-            ScanJob.state == ScanJobState.PENDING,
-        ).limit(1)
-    ) is not None
-
-
-def _get_or_create_scan_job(
-    db: Session,
-    *,
-    repository: Repository,
-    commit_sha: str,
-    branch: str,
-    event_type: str,
-    pull_request_number: int | None,
-) -> ScanJob:
-    query = select(ScanJob).where(
-        ScanJob.repository_id == repository.id,
-        ScanJob.commit_sha == commit_sha,
-        ScanJob.scan_profile == DEFAULT_SCAN_PROFILE,
-    )
-    existing = db.scalar(query)
-    if existing is not None:
-        return existing
-
-    candidate = ScanJob(
-        tenant_id=repository.tenant_id,
-        repository_id=repository.id,
-        commit_sha=commit_sha,
-        branch=branch,
-        scan_profile=DEFAULT_SCAN_PROFILE,
-        source_event=event_type,
-        pull_request_number=pull_request_number,
-        state=ScanJobState.PENDING,
-    )
-    try:
-        with db.begin_nested():
-            db.add(candidate)
-            db.flush()
-        return candidate
-    except IntegrityError:
-        existing = db.scalar(query)
-        if existing is None:
-            raise
-        return existing

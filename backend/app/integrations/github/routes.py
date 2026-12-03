@@ -1,14 +1,12 @@
 import hashlib
 import hmac
 import re
-from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from redis.exceptions import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -23,8 +21,6 @@ from app.db.models import (
     Repository,
     RepositoryProvider,
     RepositoryStatus,
-    ScanJob,
-    ScanJobState,
     User,
 )
 from app.db.session import get_db
@@ -51,7 +47,6 @@ from app.integrations.github.webhooks import (
 )
 from app.repositories.audit import record_audit_event
 from app.schemas.repository import RepositoryResponse
-from app.workers.tasks import enqueue_scan_job
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["github"])
@@ -104,35 +99,6 @@ async def _read_webhook_body(request: Request) -> bytes:
                 detail="Webhook payload too large",
             )
     return bytes(body)
-
-
-def _dispatch_pending_jobs(
-    db: Session,
-    *,
-    result: WebhookResult,
-    enqueuer: Callable[[UUID], None],
-) -> None:
-    if not result.dispatch_pending:
-        return
-    for scan_job_id in result.scan_job_ids:
-        job_is_pending = db.scalar(
-            select(ScanJob.id).where(
-                ScanJob.id == scan_job_id,
-                ScanJob.state == ScanJobState.PENDING,
-            )
-        )
-        if job_is_pending is None:
-            continue
-        enqueuer(scan_job_id)
-        db.execute(
-            update(ScanJob)
-            .where(
-                ScanJob.id == scan_job_id,
-                ScanJob.state == ScanJobState.PENDING,
-            )
-            .values(state=ScanJobState.ENQUEUED)
-        )
-        db.commit()
 
 
 @router.post(
@@ -347,23 +313,6 @@ async def receive_github_webhook(
         event_type=event_type,
         target=target,
     )
-    try:
-        await run_in_threadpool(
-            _dispatch_pending_jobs,
-            db,
-            result=result,
-            enqueuer=enqueue_scan_job,
-        )
-    except (RedisError, OSError) as error:
-        logger.warning(
-            "github_scan_job_enqueue_failed",
-            delivery_id=result.delivery_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Scan job queue is temporarily unavailable",
-            headers={"Retry-After": "5"},
-        ) from error
 
     return GitHubWebhookResponse(
         delivery_id=result.delivery_id,
