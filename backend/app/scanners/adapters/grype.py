@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable
 
 from app.core.config import get_settings
 from app.scanners.process import (
@@ -76,6 +76,9 @@ class GrypeAdapter:
             "LANG": "C.UTF-8",
             "GRYPE_CHECK_FOR_APP_UPDATE": "false",
         }
+        settings = get_settings()
+        if settings.grype_db_cache_dir:
+            environment["GRYPE_DB_CACHE_DIR"] = settings.grype_db_cache_dir
         if os.name == "nt":
             environment["SystemRoot"] = os.environ.get("SystemRoot", "")
 

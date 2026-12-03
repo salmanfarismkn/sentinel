@@ -4,7 +4,7 @@ Sentinel is an enterprise software supply-chain security and risk intelligence
 platform. This repository contains the API, frontend, PostgreSQL, Redis,
 Dramatiq workers, tenant-aware identity, repository registration, GitHub
 integration, audit events, durable scan-job orchestration, and exact-commit
-CycloneDX SBOM generation with Syft.
+CycloneDX SBOM generation with Syft and vulnerability analysis with Grype.
 
 ## Requirements
 
@@ -189,6 +189,80 @@ branch, and returns paginated comparison summaries (including comparisons with
 no changes) alongside normalized change records with both commit SHAs and
 structured indicator explanations.
 
+### Vulnerability intelligence
+
+After dependency analysis, the worker runs the pinned Grype CLI against the
+validated CycloneDX SBOM. The adapter passes an argument array (never a shell
+command), limits execution time and output size, and stores the original JSON
+report as a tenant-scoped content-addressed artifact before normalization.
+Grype's database cache is isolated in a worker-only Docker volume and is not
+mounted into the API container.
+
+Findings are associated only through parsed PURLs and component versions;
+missing or ambiguous package identity fails that vulnerability stage instead
+of falling back to package-name matching. CVEs are canonicalized, scanner
+source attribution and raw JSON are retained, and duplicate matches are
+merged. Severity, CVSS, date, and fix metadata remain nullable when absent.
+Conflicting CVSS or severity values are represented as explicit conflicts
+rather than selecting an arbitrary source or inventing a score.
+
+Finding lifecycle is conservative and branch/profile scoped. A finding first
+appears as `NEW`, then as `ACTIVE` when present in a later scan. An absent
+finding is `FIXED` only when the current component version exactly equals a
+fixed version reported by Grype for the prior finding; a newer version alone
+does not prove a fix. If the component disappeared, its prior finding is
+`RESOLVED`; if it remains but the vulnerability is no longer reported and no
+exact fix evidence exists, the prior finding becomes `NOT_DETECTED`.
+
+#### OSV and CISA KEV enrichment
+
+After Grype findings are committed, a PostgreSQL-backed refresh request is
+written in the same transaction. The dispatcher publishes its UUID to
+Dramatiq; duplicate deliveries are safe, and the dispatcher recovers expired
+worker leases and republishes requests lost before claim. External intelligence
+does not replace or rewrite Grype findings.
+
+OSV lookups use `/v1/querybatch` for package ecosystem/name/version tuples
+derived from validated PURLs. Results are cached by that exact identity;
+vulnerability details are fetched only when new or changed IDs are returned,
+and per-query pagination is bounded. CVE and GHSA aliases correlate OSV
+records with scanner findings. CISA KEV is synchronized as a validated,
+conditional-download catalog and atomically replaced only after the complete
+payload passes validation. Both providers retain source IDs, timestamps, and
+evidence locally so result reads do not depend on external API availability.
+
+Each finding exposes separate OSV and CISA KEV enrichment statuses. `MATCHED`
+means an identifier/package match; `NO_MATCH` means a fresh OSV package query
+returned no matching vulnerability; `NOT_LISTED` means a fresh CISA catalog
+did not contain the CVE; and `UNAVAILABLE` means the needed data is missing,
+incomplete, or stale. Absence from KEV is never represented as proof that a
+vulnerability is not exploited. Positive evidence is retained with a stale
+marker if a provider later becomes unavailable.
+
+Tenant owners and admins can request a durable manual refresh. Duplicate
+requests from the same tenant/provider reuse an active request; request history
+is tenant-scoped and audited.
+
+```text
+GET /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/vulnerabilities?limit=100&offset=0
+GET /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/vulnerabilities/raw
+POST /api/v1/tenants/{tenant_id}/security-intelligence/refresh
+GET  /api/v1/tenants/{tenant_id}/security-intelligence/refresh
+```
+
+The findings and raw-output endpoints require tenant membership. The findings
+endpoint returns scan state, normalized findings, lifecycle status, references,
+CVSS metadata, conflicts, enrichment status/evidence, and pagination; the raw
+endpoint returns the original Grype JSON for audit and troubleshooting. The
+refresh endpoints require an owner or admin role. Refresh submission returns
+`202 Accepted`; provider selection may include `OSV`, `CISA_KEV`, or both.
+
+The dispatcher schedules OSV cache refreshes every six hours and CISA KEV
+catalog synchronization daily by default. HTTP retries honor bounded
+`Retry-After` delays, cap response sizes, and use configurable timeouts. Manual
+refreshes and interval settings can be adjusted with the
+`SENTINEL_INTELLIGENCE_*` settings in `.env`.
+
 ```text
 POST /api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs
 GET  /api/v1/tenants/{tenant_id}/scan-jobs
@@ -206,10 +280,11 @@ is present in Redis; API readiness remains separately available at
 
 Worker and dispatcher settings are centralized under `SENTINEL_` in
 `backend/app/core/config.py`. `.env.example` lists timeout, retry, outbox poll,
-recovery lease, worker heartbeat, checkout/Syft limits, and tool parallelism.
+recovery lease, worker heartbeat, checkout/Syft/Grype limits, and tool
+parallelism.
 Compose gives the Dramatiq worker a graceful-shutdown window before forced
 termination. The API mounts the artifact volume read-only; only the worker
-writes SBOM artifacts.
+writes SBOM and Grype artifacts.
 
 Check service and migration status:
 
@@ -261,11 +336,12 @@ Pop-Location
 Remove-Item Env:\SENTINEL_TEST_DATABASE_URL
 ```
 
-The backend tests mock Git and Syft subprocesses. The Docker worker image
-installs Syft v1.57.2 from the official release archive and verifies its
-published SHA-256 before extraction; an integration smoke test can run against
-that installed binary with a fixture directory without executing repository
-code.
+The backend tests mock Git, Syft, and Grype subprocesses. The Docker worker
+image installs Syft v1.57.2 and Grype v0.122.1 from official release archives
+and verifies their published SHA-256 values before extraction. Grype's
+vulnerability database is cached only in its dedicated worker volume; the
+normalized results and original scanner output are associated with the
+immutable SBOM and scan job.
 
 For local backend execution, set `SENTINEL_DATABASE_URL`, `SENTINEL_REDIS_URL`,
 and `SENTINEL_JWT_SECRET_KEY` to values reachable/configured from the host (for

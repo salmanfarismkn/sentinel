@@ -13,12 +13,14 @@ from app.db.models import (
     ScanJob,
     ScanVulnerabilityFinding,
     VulnerabilityFindingStatus,
+    VulnerabilityFindingIntelligence,
     VulnerabilityScan,
 )
 from app.db.session import get_db
 from app.schemas.vulnerability import (
     VulnerabilityFindingListResponse,
     VulnerabilityFindingResponse,
+    VulnerabilityIntelligenceResponse,
     VulnerabilityScanResponse,
 )
 from app.services.sbom_artifacts import ArtifactStorageError, resolve_grype_artifact
@@ -111,6 +113,16 @@ def list_vulnerability_findings(
             .limit(limit)
         )
     )
+    intelligence_by_finding: dict[UUID, list[VulnerabilityFindingIntelligence]] = {}
+    if findings:
+        for item in db.scalars(
+            select(VulnerabilityFindingIntelligence).where(
+                VulnerabilityFindingIntelligence.finding_id.in_(
+                    [finding.id for finding in findings]
+                )
+            )
+        ):
+            intelligence_by_finding.setdefault(item.finding_id, []).append(item)
     return VulnerabilityFindingListResponse(
         scan=_scan_response(db, scan),
         total=total,
@@ -139,6 +151,20 @@ def list_vulnerability_findings(
                 intelligence_conflicts=finding.intelligence_conflicts,
                 status=finding.status,
                 closed_in_scan_id=finding.closed_in_scan_id,
+                intelligence=[
+                    VulnerabilityIntelligenceResponse(
+                        provider=item.provider,
+                        status=item.status,
+                        matched_ids=item.matched_ids,
+                        evidence=item.evidence,
+                        source_url=item.source_url,
+                        catalog_version=item.catalog_version,
+                        source_updated_at=item.source_updated_at,
+                        checked_at=item.checked_at,
+                        stale=item.stale,
+                    )
+                    for item in intelligence_by_finding.get(finding.id, [])
+                ],
             )
             for finding in findings
         ],

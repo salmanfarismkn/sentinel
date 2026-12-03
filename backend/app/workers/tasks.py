@@ -6,6 +6,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import get_session_factory
 from app.services.scan_execution import execute_scan_job, process_scan_job
+from app.services.intelligence_refresh import process_intelligence_refresh
 from app.workers.broker import broker
 
 configure_logging()
@@ -39,4 +40,26 @@ def scan_job_ready(scan_job_id: str) -> None:
         job_id,
         session_factory=get_session_factory(),
         executor=execute_scan_job,
+    )
+
+
+def enqueue_intelligence_refresh(request_id: UUID) -> None:
+    intelligence_refresh_ready.send(str(request_id))
+
+
+@dramatiq.actor(
+    broker=broker,
+    queue_name="default",
+    max_retries=0,
+    time_limit=(settings.intelligence_refresh_lease_seconds - 10) * 1000,
+)
+def intelligence_refresh_ready(request_id: str) -> None:
+    try:
+        refresh_id = UUID(request_id)
+    except (ValueError, TypeError):
+        logger.error("invalid_intelligence_refresh_message")
+        return
+    process_intelligence_refresh(
+        refresh_id,
+        session_factory=get_session_factory(),
     )

@@ -8,8 +8,13 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_database, get_session_factory
 from app.services.health import close_redis
+from app.services.intelligence_refresh import (
+    dispatch_due_intelligence_refreshes,
+    enqueue_due_scheduled_refreshes,
+    recover_abandoned_intelligence_refreshes,
+)
 from app.services.scan_jobs import dispatch_due_outbox, recover_abandoned_jobs
-from app.workers.tasks import enqueue_scan_job
+from app.workers.tasks import enqueue_intelligence_refresh, enqueue_scan_job
 
 configure_logging()
 logger = get_logger(__name__)
@@ -32,6 +37,12 @@ def run_dispatcher() -> None:
             try:
                 recover_abandoned_jobs(session_factory)
                 dispatch_due_outbox(session_factory, enqueue=enqueue_scan_job)
+                recover_abandoned_intelligence_refreshes(session_factory)
+                enqueue_due_scheduled_refreshes(session_factory)
+                dispatch_due_intelligence_refreshes(
+                    session_factory,
+                    enqueue=enqueue_intelligence_refresh,
+                )
             except (SQLAlchemyError, RedisError):
                 logger.error("scan_outbox_dispatch_cycle_failed")
             _shutdown.wait(settings.scan_outbox_poll_interval_seconds)

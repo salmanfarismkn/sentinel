@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core import config
 from app.core.config import get_settings
 from app.db.models import (
+    IntelligenceFindingStatus,
     Membership,
     Repository,
     RepositoryProvider,
@@ -29,8 +30,11 @@ from app.db.models import (
 )
 from app.scanners.adapters.grype import GrypeTimeout
 from app.services.auth import hash_password, issue_access_token
-from app.services.sbom_artifacts import store_sbom_artifact
-from app.services.vulnerability_analysis import analyze_vulnerabilities
+from app.services.sbom_artifacts import resolve_sbom_artifact, store_sbom_artifact
+from app.services.vulnerability_analysis import (
+    VulnerabilityScanInputError,
+    analyze_vulnerabilities,
+)
 from app.services.vulnerability_normalization import (
     InvalidGrypeOutput,
     normalize_grype_output,
@@ -171,6 +175,43 @@ def test_normalizer_handles_multiple_vulnerabilities_components_and_missing_data
     assert next(item for item in result.findings if item.component_id == second.id)
 
 
+def test_normalizer_preserves_missing_installed_version() -> None:
+    component = _component("pkg:pypi/requests", version=None)
+    result = normalize_grype_output(
+        _report(
+            [
+                _grype_match(
+                    "CVE-2024-12345",
+                    "pkg:pypi/requests",
+                    version=None,
+                )
+            ]
+        ),
+        [component],
+    )
+
+    assert result.findings[0].installed_version is None
+
+
+def test_normalizer_preserves_unsupported_severity_without_promoting_it() -> None:
+    component = _component()
+    result = normalize_grype_output(
+        _report(
+            [
+                _grype_match(
+                    "CVE-2024-12345",
+                    component.purl or "",
+                    severity="Unknown",
+                )
+            ]
+        ),
+        [component],
+    )
+
+    assert result.findings[0].severity is None
+    assert result.findings[0].severity_raw == "Unknown"
+
+
 def test_normalizer_deduplicates_and_keeps_conflicting_intelligence_explicit() -> None:
     component = _component()
     match = _grype_match("CVE-2024-12345", component.purl or "")
@@ -196,6 +237,42 @@ def test_normalizer_deduplicates_and_keeps_conflicting_intelligence_explicit() -
     }
 
 
+def test_normalizer_marks_cross_source_conflicts_without_losing_attribution() -> None:
+    component = _component()
+    result = normalize_grype_output(
+        _report(
+            [
+                _grype_match(
+                    "CVE-2024-12345",
+                    component.purl or "",
+                    source="https://source-one.test",
+                    cvss_score=8.2,
+                ),
+                _grype_match(
+                    "CVE-2024-12345",
+                    component.purl or "",
+                    source="https://source-two.test",
+                    cvss_score=5.1,
+                ),
+            ]
+        ),
+        [component],
+    )
+
+    assert len(result.findings) == 2
+    assert {item.source for item in result.findings} == {
+        "https://source-one.test",
+        "https://source-two.test",
+    }
+    assert all(
+        any(
+            conflict["field"] == "cvss_score"
+            for conflict in item.intelligence_conflicts
+        )
+        for item in result.findings
+    )
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -219,6 +296,42 @@ def test_normalizer_rejects_name_only_or_ambiguous_component_association() -> No
                     _grype_match(
                         "CVE-2024-12345",
                         "pkg:pypi/other-package@1.0.0",
+                        version="1.0.0",
+                    )
+                ]
+            ),
+            [component],
+        )
+
+
+def test_normalizer_does_not_match_conflicting_purl_registry_qualifiers() -> None:
+    component = _component(
+        "pkg:pypi/requests@1.0.0?registry=https%3A%2F%2Fregistry-one.test"
+    )
+    with pytest.raises(InvalidGrypeOutput):
+        normalize_grype_output(
+            _report(
+                [
+                    _grype_match(
+                        "CVE-2024-12345",
+                        "pkg:pypi/requests@1.0.0?registry=https%3A%2F%2Fregistry-two.test",
+                        version="1.0.0",
+                    )
+                ]
+            ),
+            [component],
+        )
+
+
+def test_normalizer_rejects_conflicting_purl_and_installed_versions() -> None:
+    component = _component()
+    with pytest.raises(InvalidGrypeOutput):
+        normalize_grype_output(
+            _report(
+                [
+                    _grype_match(
+                        "CVE-2024-12345",
+                        "pkg:pypi/requests@2.0.0",
                         version="1.0.0",
                     )
                 ]
@@ -425,6 +538,9 @@ def test_vulnerability_scan_is_idempotent_and_raw_output_is_downloadable(
     assert response.status_code == 200
     assert response.json()["total"] == 1
     assert response.json()["findings"][0]["vulnerability_id"] == "CVE-2024-12345"
+    enrichment = response.json()["findings"][0]["intelligence"]
+    assert {item["provider"] for item in enrichment} == {"OSV", "CISA_KEV"}
+    assert all(item["status"] == IntelligenceFindingStatus.NOT_QUERIED for item in enrichment)
     raw_response = client.get(f"{base}/raw", headers=headers)
     assert raw_response.status_code == 200
     assert raw_response.content == output
@@ -569,4 +685,44 @@ def test_invalid_output_is_retained_for_audit_but_scan_fails(
         assert scan.state == VulnerabilityScanState.FAILED
         assert scan.raw_output_key is not None
         assert scan.raw_output_sha256 == hashlib.sha256(invalid_output).hexdigest()
+
+
+def test_tampered_sbom_is_rejected_before_grype_runs(
+    database_engine,
+    tmp_path: Path,
+) -> None:
+    _configure_artifacts(tmp_path)
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    _, tenant_id, repository_id = _create_tenant_and_repository(factory)
+    job, sbom_id, _ = _create_job_and_sbom(
+        session_factory=factory,
+        tenant_id=tenant_id,
+        repository_id=repository_id,
+        sequence=1,
+    )
+    with Session(database_engine) as db:
+        sbom = db.get(ScanSBOM, sbom_id)
+        assert sbom is not None
+        artifact = resolve_sbom_artifact(sbom.artifact_key)
+    artifact.write_bytes(b"tampered")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    adapter = FakeGrypeAdapter(_report([]))
+
+    with pytest.raises(VulnerabilityScanInputError):
+        analyze_vulnerabilities(
+            job=job,
+            sbom_id=sbom_id,
+            workspace=workspace,
+            session_factory=factory,
+            adapter=adapter,
+        )
+
+    assert adapter.calls == 0
+    with Session(database_engine) as db:
+        scan = db.scalar(
+            select(VulnerabilityScan).where(VulnerabilityScan.scan_job_id == job.id)
+        )
+        assert scan is not None
+        assert scan.state == VulnerabilityScanState.FAILED
 

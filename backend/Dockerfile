@@ -34,7 +34,7 @@ COPY backend/ ./
 
 RUN groupadd --gid 10001 sentinel \
     && useradd --uid 10001 --gid sentinel --create-home --home-dir /home/sentinel sentinel \
-    && mkdir -p /var/lib/sentinel/artifacts \
+    && mkdir -p /var/lib/sentinel/artifacts /var/lib/sentinel/grype-cache \
     && chown -R sentinel:sentinel /var/lib/sentinel /home/sentinel
 
 ENV HOME=/home/sentinel

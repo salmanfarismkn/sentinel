@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     git_executable: str = "git"
     syft_executable: str = "syft"
     grype_executable: str = "grype"
+    grype_db_cache_dir: str | None = None
     scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     scan_grype_timeout_seconds: int = Field(default=600, ge=1, le=3600)
@@ -44,6 +45,23 @@ class Settings(BaseSettings):
     scan_max_sbom_components: int = Field(default=250_000, ge=1)
     scan_max_sbom_dependencies: int = Field(default=500_000, ge=1)
     scan_tool_parallelism: int = Field(default=2, ge=1, le=32)
+    osv_api_url: str = "https://api.osv.dev"
+    cisa_kev_catalog_url: str = (
+        "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    )
+    intelligence_http_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    intelligence_http_max_retries: int = Field(default=3, ge=1, le=10)
+    intelligence_retry_base_seconds: int = Field(default=1, ge=0, le=60)
+    intelligence_retry_max_seconds: int = Field(default=30, ge=1, le=300)
+    intelligence_cache_ttl_seconds: int = Field(default=21600, ge=60, le=604800)
+    intelligence_osv_sync_interval_seconds: int = Field(default=21600, ge=60, le=604800)
+    intelligence_kev_sync_interval_seconds: int = Field(default=86400, ge=60, le=604800)
+    intelligence_max_stale_kev_seconds: int = Field(default=172800, ge=60, le=1209600)
+    intelligence_batch_size: int = Field(default=100, ge=1, le=1000)
+    intelligence_max_response_bytes: int = Field(default=32_000_000, ge=1024)
+    intelligence_max_detail_fetches: int = Field(default=500, ge=1, le=5000)
+    intelligence_refresh_max_attempts: int = Field(default=3, ge=1, le=10)
+    intelligence_refresh_lease_seconds: int = Field(default=3600, ge=60, le=14400)
 
     @model_validator(mode="after")
     def validate_worker_heartbeat_timing(self) -> "Settings":

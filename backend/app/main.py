@@ -7,6 +7,7 @@ from app.api.routes.auth import router as auth_router
 from app.api.routes.dependency_history import router as dependency_history_router
 from app.api.routes.health import router as health_router
 from app.api.routes.repositories import router as repositories_router
+from app.api.routes.security_intelligence import router as security_intelligence_router
 from app.api.routes.scan_jobs import router as scan_jobs_router
 from app.api.routes.sboms import router as sboms_router
 from app.api.routes.tenants import router as tenants_router
@@ -46,6 +47,7 @@ def create_app() -> FastAPI:
     application.include_router(sboms_router)
     application.include_router(dependency_history_router)
     application.include_router(vulnerabilities_router)
+    application.include_router(security_intelligence_router)
     return application
 
 

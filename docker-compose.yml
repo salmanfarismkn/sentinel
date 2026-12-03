@@ -81,6 +81,7 @@ services:
     environment:
       SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
     command:
       [
         "dramatiq",
@@ -110,6 +111,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=2g,mode=1777
     volumes:
       - sbom_artifacts:/var/lib/sentinel/artifacts
+      - grype_cache:/var/lib/sentinel/grype-cache
     stop_grace_period: 11m
     healthcheck:
       test:
@@ -160,3 +162,4 @@ volumes:
   redis_data:
   frontend_node_modules:
   sbom_artifacts:
+  grype_cache:

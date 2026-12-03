@@ -10,6 +10,13 @@ from app.scanners.adapters.git import (
     RepositoryCheckoutTimeout,
     RepositoryTooLarge,
 )
+from app.scanners.adapters.grype import (
+    GrypeAdapter,
+    GrypeExecutionError,
+    GrypeInvalidSBOM,
+    GrypeOutputTooLarge,
+    GrypeTimeout,
+)
 from app.scanners.adapters.syft import (
     SBOMTooLarge,
     SyftAdapter,
@@ -290,3 +297,101 @@ def test_syft_rejects_oversized_output(tmp_path: Path) -> None:
             max_sbom_size_bytes=16,
             process_runner=runner,
         ).generate(repository_path=repository_path, output_path=output_path)
+
+
+def test_grype_adapter_scans_sbom_using_argv_and_bounded_output(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+    output_path = workspace / "grype.json"
+    content = b'{"matches":[]}'
+    calls: list[list[str]] = []
+
+    def runner(arguments: list[str], **kwargs) -> None:
+        calls.append(arguments)
+        assert kwargs["cwd"] == workspace
+        assert kwargs["timeout_seconds"] == 10
+        assert kwargs["size_limited_path"] == output_path
+        assert kwargs["max_size_bytes"] == 1024
+        output_path.write_bytes(content)
+
+    result = GrypeAdapter(
+        executable="grype",
+        timeout_seconds=10,
+        max_output_bytes=1024,
+        process_runner=runner,
+    ).scan(sbom_path=sbom_path, output_path=output_path, workspace=workspace)
+
+    assert result == content
+    assert calls == [
+        [
+            "grype",
+            f"sbom:{sbom_path}",
+            "--output",
+            "json",
+            "--file",
+            str(output_path),
+            "--by-cve",
+            "--quiet",
+        ]
+    ]
+
+
+def test_grype_maps_timeout_failure_and_output_limit(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+
+    def timeout(*_args, **_kwargs) -> None:
+        raise ProcessTimeoutError
+
+    with pytest.raises(GrypeTimeout):
+        GrypeAdapter(process_runner=timeout).scan(
+            sbom_path=sbom_path,
+            output_path=workspace / "timeout.json",
+            workspace=workspace,
+        )
+
+    def failed(*_args, **_kwargs) -> None:
+        raise ProcessExecutionError
+
+    with pytest.raises(GrypeExecutionError):
+        GrypeAdapter(process_runner=failed).scan(
+            sbom_path=sbom_path,
+            output_path=workspace / "failed.json",
+            workspace=workspace,
+        )
+
+    def oversized(_arguments: list[str], **kwargs) -> None:
+        assert kwargs["max_size_bytes"] == 32
+        (workspace / "large.json").write_bytes(b"x" * 33)
+
+    with pytest.raises(GrypeOutputTooLarge):
+        GrypeAdapter(
+            max_output_bytes=32,
+            process_runner=oversized,
+        ).scan(
+            sbom_path=sbom_path,
+            output_path=workspace / "large.json",
+            workspace=workspace,
+        )
+
+
+def test_grype_rejects_missing_sbom_before_execution(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    called = False
+
+    def runner(*_args, **_kwargs) -> None:
+        nonlocal called
+        called = True
+
+    with pytest.raises(GrypeInvalidSBOM):
+        GrypeAdapter(process_runner=runner).scan(
+            sbom_path=workspace / "missing.cdx.json",
+            output_path=workspace / "grype.json",
+            workspace=workspace,
+        )
+    assert not called

@@ -10,6 +10,8 @@ _SOURCE_QUALIFIERS = {"download_url", "registry", "repository_url"}
 @dataclass(frozen=True)
 class PackageURLIdentity:
     ecosystem: str
+    name: str
+    namespace: tuple[str, ...]
     identity: str
     full_identity: str
     match_identity: str
@@ -75,6 +77,8 @@ def parse_package_url(purl: str | None) -> PackageURLIdentity | None:
         }
         return PackageURLIdentity(
             ecosystem=ecosystem,
+            name=name,
+            namespace=tuple(namespace),
             identity=json.dumps(identity_data, sort_keys=True, separators=(",", ":")),
             full_identity=json.dumps(full_data, sort_keys=True, separators=(",", ":")),
             match_identity=json.dumps(match_data, sort_keys=True, separators=(",", ":")),

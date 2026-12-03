@@ -29,6 +29,17 @@ from app.db.models.sbom import (
     ScanSBOMComponent,
     ScanSBOMDependency,
 )
+from app.db.models.security_intelligence import (
+    CISAKnownExploitedVulnerability,
+    IntelligenceFindingStatus,
+    IntelligenceProvider,
+    IntelligenceRefreshRequest,
+    IntelligenceRefreshState,
+    IntelligenceSyncState,
+    OSVPackageVersionCache,
+    OSVVulnerability,
+    VulnerabilityFindingIntelligence,
+)
 from app.db.models.vulnerability import (
     ScanVulnerabilityFinding,
     VulnerabilityFindingStatus,
@@ -39,13 +50,21 @@ from app.db.models.vulnerability import (
 __all__ = [
     "AuditEvent",
     "Base",
+    "CISAKnownExploitedVulnerability",
     "DependencyChangeClassification",
     "GitHubConnection",
     "GitHubCredentialType",
     "GitHubDeliveryScanJob",
     "GitHubWebhookDelivery",
     "GitHubWebhookDeliveryState",
+    "IntelligenceFindingStatus",
+    "IntelligenceProvider",
+    "IntelligenceRefreshRequest",
+    "IntelligenceRefreshState",
+    "IntelligenceSyncState",
     "Membership",
+    "OSVPackageVersionCache",
+    "OSVVulnerability",
     "Repository",
     "RepositoryProvider",
     "RepositoryStatus",
@@ -67,4 +86,5 @@ __all__ = [
     "VulnerabilityFindingStatus",
     "VulnerabilityScan",
     "VulnerabilityScanState",
+    "VulnerabilityFindingIntelligence",
 ]
