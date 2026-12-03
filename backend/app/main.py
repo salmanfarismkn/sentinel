@@ -10,6 +10,7 @@ from app.api.routes.repositories import router as repositories_router
 from app.api.routes.scan_jobs import router as scan_jobs_router
 from app.api.routes.sboms import router as sboms_router
 from app.api.routes.tenants import router as tenants_router
+from app.api.routes.vulnerabilities import router as vulnerabilities_router
 from app.integrations.github.routes import router as github_router
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_database
@@ -44,6 +45,7 @@ def create_app() -> FastAPI:
     application.include_router(scan_jobs_router)
     application.include_router(sboms_router)
     application.include_router(dependency_history_router)
+    application.include_router(vulnerabilities_router)
     return application
 
 

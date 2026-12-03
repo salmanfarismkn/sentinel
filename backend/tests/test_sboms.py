@@ -181,6 +181,15 @@ class FakeSyftAdapter:
         return self.content
 
 
+class FakeGrypeAdapter:
+    content = json.dumps(
+        {"descriptor": {"name": "grype", "version": "0.122.1"}, "matches": []}
+    ).encode()
+
+    def scan(self, **_kwargs) -> bytes:
+        return self.content
+
+
 def install_pipeline_fakes(
     monkeypatch,
     external_repository_id: str,
@@ -195,6 +204,7 @@ def install_pipeline_fakes(
     monkeypatch.setattr(scan_pipeline, "GitHubAPIClient", FakeGitHubClient)
     monkeypatch.setattr(scan_pipeline, "GitCheckoutAdapter", FakeCheckoutAdapter)
     monkeypatch.setattr(scan_pipeline, "SyftAdapter", FakeSyftAdapter)
+    monkeypatch.setattr(scan_pipeline, "GrypeAdapter", FakeGrypeAdapter)
 
 
 def configure_storage(settings, tmp_path: Path) -> None:

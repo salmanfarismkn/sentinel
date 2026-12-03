@@ -29,6 +29,12 @@ from app.db.models.sbom import (
     ScanSBOMComponent,
     ScanSBOMDependency,
 )
+from app.db.models.vulnerability import (
+    ScanVulnerabilityFinding,
+    VulnerabilityFindingStatus,
+    VulnerabilityScan,
+    VulnerabilityScanState,
+)
 
 __all__ = [
     "AuditEvent",
@@ -55,6 +61,10 @@ __all__ = [
     "ScanSBOMComponent",
     "ScanSBOMDependency",
     "ScanDependencyChange",
+    "ScanVulnerabilityFinding",
     "Tenant",
     "User",
+    "VulnerabilityFindingStatus",
+    "VulnerabilityScan",
+    "VulnerabilityScanState",
 ]

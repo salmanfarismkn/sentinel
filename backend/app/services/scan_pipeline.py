@@ -21,6 +21,7 @@ from app.integrations.github.credentials import (
     StaticGitHubTokenProvider,
 )
 from app.scanners.adapters.git import GitCheckoutAdapter
+from app.scanners.adapters.grype import GrypeAdapter
 from app.scanners.adapters.syft import SyftAdapter
 from app.services.dependency_analysis import create_dependency_comparison
 from app.services.sbom_artifacts import (
@@ -29,6 +30,7 @@ from app.services.sbom_artifacts import (
     store_sbom_artifact,
 )
 from app.services.sbom_validation import NormalizedSBOM, normalize_sbom
+from app.services.vulnerability_analysis import analyze_vulnerabilities
 from app.services.scan_execution import ScanExecutionContext, ScanJobSnapshot
 
 logger = get_logger(__name__)
@@ -260,5 +262,15 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
             lambda _: create_dependency_comparison(
                 sbom_ids[0],
                 session_factory=context.session_factory,
+            ),
+        )
+        context.run_stage(
+            "vulnerabilities",
+            lambda workspace: analyze_vulnerabilities(
+                job=job,
+                sbom_id=sbom_ids[0],
+                workspace=workspace,
+                session_factory=context.session_factory,
+                adapter=GrypeAdapter(),
             ),
         )

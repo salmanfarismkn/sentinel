@@ -1,0 +1,177 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.dependencies import READ_ROLES, require_tenant_roles
+from app.core.logging import get_logger
+from app.db.models import (
+    Membership,
+    ScanJob,
+    ScanVulnerabilityFinding,
+    VulnerabilityFindingStatus,
+    VulnerabilityScan,
+)
+from app.db.session import get_db
+from app.schemas.vulnerability import (
+    VulnerabilityFindingListResponse,
+    VulnerabilityFindingResponse,
+    VulnerabilityScanResponse,
+)
+from app.services.sbom_artifacts import ArtifactStorageError, resolve_grype_artifact
+
+router = APIRouter(
+    prefix="/api/v1/tenants/{tenant_id}/scan-jobs",
+    tags=["vulnerabilities"],
+)
+logger = get_logger(__name__)
+
+
+def _get_scan(db: Session, *, tenant_id: UUID, scan_job_id: UUID) -> VulnerabilityScan:
+    job = db.scalar(
+        select(ScanJob.id).where(
+            ScanJob.id == scan_job_id,
+            ScanJob.tenant_id == tenant_id,
+        )
+    )
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scan job not found")
+    scan = db.scalar(
+        select(VulnerabilityScan).where(
+            VulnerabilityScan.scan_job_id == scan_job_id,
+            VulnerabilityScan.tenant_id == tenant_id,
+        )
+    )
+    if scan is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vulnerability scan not found",
+        )
+    return scan
+
+
+def _scan_response(db: Session, scan: VulnerabilityScan) -> VulnerabilityScanResponse:
+    findings_total = db.scalar(
+        select(func.count()).select_from(ScanVulnerabilityFinding).where(
+            ScanVulnerabilityFinding.vulnerability_scan_id == scan.id
+        )
+    ) or 0
+    return VulnerabilityScanResponse(
+        id=scan.id,
+        scan_job_id=scan.scan_job_id,
+        repository_id=scan.repository_id,
+        sbom_id=scan.sbom_id,
+        state=scan.state,
+        tool_name=scan.tool_name,
+        tool_version=scan.tool_version,
+        raw_output_sha256=scan.raw_output_sha256,
+        raw_output_size_bytes=scan.raw_output_size_bytes,
+        last_error_code=scan.last_error_code,
+        started_at=scan.started_at,
+        completed_at=scan.completed_at,
+        findings_total=findings_total,
+    )
+
+
+@router.get(
+    "/{scan_job_id}/vulnerabilities",
+    response_model=VulnerabilityFindingListResponse,
+)
+def list_vulnerability_findings(
+    tenant_id: UUID,
+    scan_job_id: UUID,
+    _: Annotated[Membership, Depends(require_tenant_roles(*READ_ROLES))],
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    finding_status: VulnerabilityFindingStatus | None = None,
+) -> VulnerabilityFindingListResponse:
+    scan = _get_scan(db, tenant_id=tenant_id, scan_job_id=scan_job_id)
+    query = select(ScanVulnerabilityFinding).where(
+        ScanVulnerabilityFinding.vulnerability_scan_id == scan.id
+    )
+    count_query = select(func.count()).select_from(ScanVulnerabilityFinding).where(
+        ScanVulnerabilityFinding.vulnerability_scan_id == scan.id
+    )
+    if finding_status is not None:
+        query = query.where(ScanVulnerabilityFinding.status == finding_status)
+        count_query = count_query.where(ScanVulnerabilityFinding.status == finding_status)
+    total = db.scalar(count_query) or 0
+    findings = list(
+        db.scalars(
+            query.order_by(
+                ScanVulnerabilityFinding.vulnerability_id,
+                ScanVulnerabilityFinding.component_purl,
+                ScanVulnerabilityFinding.id,
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+    )
+    return VulnerabilityFindingListResponse(
+        scan=_scan_response(db, scan),
+        total=total,
+        limit=limit,
+        offset=offset,
+        findings=[
+            VulnerabilityFindingResponse(
+                id=finding.id,
+                component_id=finding.component_id,
+                vulnerability_id=finding.vulnerability_id,
+                source=finding.source,
+                component_purl=finding.component_purl,
+                installed_version=finding.installed_version,
+                affected_range=finding.affected_range,
+                affected_ranges=finding.affected_ranges,
+                fixed_version=finding.fixed_version,
+                fixed_versions=finding.fixed_versions,
+                severity=finding.severity,
+                severity_raw=finding.severity_raw,
+                cvss_score=finding.cvss_score,
+                cvss_vector=finding.cvss_vector,
+                cvss_metadata=finding.cvss_metadata,
+                published_at=finding.published_at,
+                modified_at=finding.modified_at,
+                references=finding.references,
+                intelligence_conflicts=finding.intelligence_conflicts,
+                status=finding.status,
+                closed_in_scan_id=finding.closed_in_scan_id,
+            )
+            for finding in findings
+        ],
+    )
+
+
+@router.get("/{scan_job_id}/vulnerabilities/raw")
+def download_vulnerability_scan_output(
+    tenant_id: UUID,
+    scan_job_id: UUID,
+    _: Annotated[Membership, Depends(require_tenant_roles(*READ_ROLES))],
+    db: Annotated[Session, Depends(get_db)],
+) -> FileResponse:
+    scan = _get_scan(db, tenant_id=tenant_id, scan_job_id=scan_job_id)
+    if scan.raw_output_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Raw vulnerability scan output is not available",
+        )
+    try:
+        artifact = resolve_grype_artifact(scan.raw_output_key)
+    except ArtifactStorageError as error:
+        logger.error(
+            "grype_artifact_unavailable",
+            scan_job_id=str(scan_job_id),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Raw vulnerability scan output is unavailable",
+        ) from error
+    return FileResponse(
+        artifact,
+        media_type="application/json",
+        filename=f"{scan_job_id}.grype.json",
+        headers={"ETag": f'"{scan.raw_output_sha256}"'} if scan.raw_output_sha256 else {},
+    )

@@ -4,6 +4,9 @@ ARG TARGETARCH
 ARG SYFT_VERSION=1.57.2
 ARG SYFT_SHA256_AMD64=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
 ARG SYFT_SHA256_ARM64=8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
+ARG GRYPE_VERSION=0.122.1
+ARG GRYPE_SHA256_AMD64=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+ARG GRYPE_SHA256_ARM64=819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -16,6 +19,11 @@ RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; checksums={
     && tar -xzf /tmp/syft.tar.gz -C /usr/local/bin syft \
     && rm /tmp/syft.tar.gz \
     && syft version
+
+RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; checksums={'amd64':'${GRYPE_SHA256_AMD64}','arm64':'${GRYPE_SHA256_ARM64}'}; filename=f'grype_${GRYPE_VERSION}_linux_{arch}.tar.gz'; data=urllib.request.urlopen(f'https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/{filename}', timeout=60).read(); assert arch in checksums and hashlib.sha256(data).hexdigest() == checksums[arch], 'Grype archive checksum mismatch'; open('/tmp/grype.tar.gz','wb').write(data)" \
+    && tar --no-same-owner -xzf /tmp/grype.tar.gz -C /usr/local/bin grype \
+    && rm /tmp/grype.tar.gz \
+    && grype version
 
 WORKDIR /app
 
