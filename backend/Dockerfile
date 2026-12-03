@@ -24,8 +24,8 @@ RUN python -m pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./
 
-RUN groupadd --system --gid 10001 sentinel \
-    && useradd --system --uid 10001 --gid sentinel --create-home --home-dir /home/sentinel sentinel \
+RUN groupadd --gid 10001 sentinel \
+    && useradd --uid 10001 --gid sentinel --create-home --home-dir /home/sentinel sentinel \
     && mkdir -p /var/lib/sentinel/artifacts \
     && chown -R sentinel:sentinel /var/lib/sentinel /home/sentinel
 

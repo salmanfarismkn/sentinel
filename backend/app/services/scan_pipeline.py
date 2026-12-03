@@ -1,3 +1,4 @@
+import hashlib
 import re
 from pathlib import Path
 from uuid import UUID
@@ -5,11 +6,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.config import get_settings
+from app.core import config
 from app.core.logging import get_logger
 from app.db.models import (
     RepositoryProvider,
-    ScanJob,
     ScanSBOM,
     ScanSBOMComponent,
     ScanSBOMDependency,
@@ -20,17 +20,14 @@ from app.integrations.github.credentials import (
     PersonalAccessTokenProvider,
     StaticGitHubTokenProvider,
 )
-from app.scanners.adapters.git import (
-    GitCheckoutAdapter,
-    RepositoryCheckoutError,
-)
+from app.scanners.adapters.git import GitCheckoutAdapter
 from app.scanners.adapters.syft import SyftAdapter
 from app.services.sbom_artifacts import (
     ArtifactStorageError,
     delete_sbom_artifact,
     store_sbom_artifact,
 )
-from app.services.sbom_validation import InvalidSBOM, NormalizedSBOM, normalize_sbom
+from app.services.sbom_validation import NormalizedSBOM, normalize_sbom
 from app.services.scan_execution import ScanExecutionContext, ScanJobSnapshot
 
 logger = get_logger(__name__)
@@ -171,7 +168,6 @@ def _persist_sbom(
                         supplier=component.supplier,
                         licenses=component.licenses,
                         hashes=component.hashes,
-                        is_root=False,
                     )
                     for component in normalized.components
                 ]
@@ -180,6 +176,8 @@ def _persist_sbom(
                 [
                     ScanSBOMDependency(
                         scan_sbom_id=sbom.id,
+                        source_key=hashlib.sha256(source_ref.encode("utf-8")).hexdigest(),
+                        target_key=hashlib.sha256(target_ref.encode("utf-8")).hexdigest(),
                         source_ref=source_ref,
                         target_ref=target_ref,
                     )
@@ -203,7 +201,7 @@ def _persist_sbom(
 
 
 def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> None:
-    settings = get_settings()
+    settings = config.get_settings()
     if job.repository_provider != RepositoryProvider.GITHUB:
         raise GitHubRepositoryUnavailable
 
@@ -233,7 +231,11 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
             repository_path=repository_path[0],
             output_path=context.workspace / "sbom.cdx.json",
         )
-        normalized = normalize_sbom(content)
+        normalized = normalize_sbom(
+            content,
+            max_components=settings.scan_max_sbom_components,
+            max_dependencies=settings.scan_max_sbom_dependencies,
+        )
         _persist_sbom(
             context=context,
             job=job,

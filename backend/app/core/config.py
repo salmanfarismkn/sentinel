@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     scan_max_repository_size_bytes: int = Field(default=1_073_741_824, ge=1)
     scan_max_sbom_size_bytes: int = Field(default=104_857_600, ge=1)
+    scan_max_sbom_components: int = Field(default=250_000, ge=1)
+    scan_max_sbom_dependencies: int = Field(default=500_000, ge=1)
     scan_tool_parallelism: int = Field(default=2, ge=1, le=32)
 
     @model_validator(mode="after")

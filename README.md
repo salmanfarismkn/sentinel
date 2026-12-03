@@ -3,8 +3,8 @@
 Sentinel is an enterprise software supply-chain security and risk intelligence
 platform. This repository contains the API, frontend, PostgreSQL, Redis,
 Dramatiq workers, tenant-aware identity, repository registration, GitHub
-integration, audit events, and durable scan-job orchestration. Scanner
-execution and security analysis are not implemented yet.
+integration, audit events, durable scan-job orchestration, and exact-commit
+CycloneDX SBOM generation with Syft.
 
 ## Requirements
 
@@ -74,9 +74,9 @@ Repository removal is a soft removal so audit history remains available.
 
 ### GitHub integration and webhooks
 
-Connect a fine-grained GitHub token with repository metadata read access. The
-token is checked with GitHub, encrypted before it is stored, and never returned
-by the API. Generate a new Fernet key and configure the same
+Connect a fine-grained GitHub token with repository metadata and contents read
+access. The token is checked with GitHub, encrypted before it is stored, and
+never returned by the API. Generate a new Fernet key and configure the same
 `SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY` in the API and worker environment for
 any deployment beyond isolated local development.
 
@@ -119,10 +119,43 @@ sanitized error code. Workers use a private temporary directory and remove it
 when execution ends. Running jobs cannot be cancelled; queued or retrying jobs
 can be cancelled safely.
 
-Scanner adapters are deliberately not installed. Until an executor is
-implemented, a dispatched job records `scanner_pipeline_unavailable`, retries
-within its configured bound, and then fails rather than reporting a fake
-successful scan.
+### Repository checkout and SBOM generation
+
+The worker obtains the tenant's encrypted GitHub token, checks repository
+identity and size with GitHub, and checks out the requested immutable commit
+SHA. Checkout uses shallow Git operations and a short-lived authorization
+header; credentials are not placed in the repository URL, command arguments,
+logs, or persistent Git configuration. Git hooks, system/global Git
+configuration, LFS smudging, file/ext protocols, and submodule recursion are
+disabled. The worker does not execute repository scripts. Syft scans only the
+checked-out directory and writes CycloneDX JSON.
+
+The worker enforces per-command timeouts, a 1 GiB default repository limit,
+100 MiB SBOM limit, 250,000-component and 500,000-relationship limits,
+two-tool-worker parallelism, and Docker CPU/memory/PID limits. The scan
+workspace is private, ephemeral, and mounted `noexec`; symlink checkout entries
+are rejected. The Compose worker runs as an unprivileged user, read-only apart
+from its temporary workspace and artifact volume, with no Docker socket. Change
+limits with the `SENTINEL_SCAN_*` settings in `.env`.
+
+The original CycloneDX document is validated, hashed with SHA-256, stored in
+the persistent `sbom_artifacts` volume, and associated with the tenant,
+repository, scan-job ID, exact commit, generation timestamp, and Syft version.
+Normalized components and dependency edges are committed in PostgreSQL with
+deduplication. Failed or invalid Syft output does not create a successful
+result. The worker records stage errors and uses the existing bounded retry
+policy.
+
+```text
+GET /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/sbom
+GET /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/sbom/components?limit=100&offset=0
+GET /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/sbom/dependencies?limit=100&offset=0
+```
+
+SBOM download, component listing, and dependency listing are tenant-scoped and
+require an authenticated tenant member. The raw artifact is returned as
+CycloneDX JSON; list endpoints expose normalized metadata with bounded
+pagination.
 
 ```text
 POST /api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs
@@ -141,8 +174,10 @@ is present in Redis; API readiness remains separately available at
 
 Worker and dispatcher settings are centralized under `SENTINEL_` in
 `backend/app/core/config.py`. `.env.example` lists timeout, retry, outbox poll,
-recovery lease, and worker heartbeat defaults. Compose gives the Dramatiq
-worker a graceful-shutdown window before forced termination.
+recovery lease, worker heartbeat, checkout/Syft limits, and tool parallelism.
+Compose gives the Dramatiq worker a graceful-shutdown window before forced
+termination. The API mounts the artifact volume read-only; only the worker
+writes SBOM artifacts.
 
 Check service and migration status:
 
@@ -193,6 +228,12 @@ python -m pytest
 Pop-Location
 Remove-Item Env:\SENTINEL_TEST_DATABASE_URL
 ```
+
+The backend tests mock Git and Syft subprocesses. The Docker worker image
+installs Syft v1.57.2 from the official release archive and verifies its
+published SHA-256 before extraction; an integration smoke test can run against
+that installed binary with a fixture directory without executing repository
+code.
 
 For local backend execution, set `SENTINEL_DATABASE_URL`, `SENTINEL_REDIS_URL`,
 and `SENTINEL_JWT_SECRET_KEY` to values reachable/configured from the host (for

@@ -29,10 +29,6 @@ _STAGE_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$")
 _ERROR_CODE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 
 
-class ScanPipelineUnavailable(Exception):
-    error_code = "scanner_pipeline_unavailable"
-
-
 @dataclass(frozen=True)
 class ScanJobSnapshot:
     id: UUID

@@ -48,8 +48,6 @@ def upgrade() -> None:
     )
     op.create_index("ix_scan_sboms_tenant_id", "scan_sboms", ["tenant_id"])
     op.create_index("ix_scan_sboms_repository_id", "scan_sboms", ["repository_id"])
-    op.create_index("ix_scan_sboms_scan_job_id", "scan_sboms", ["scan_job_id"])
-
     op.create_table(
         "scan_sbom_components",
         sa.Column("id", sa.Uuid(as_uuid=True), nullable=False),
@@ -63,7 +61,6 @@ def upgrade() -> None:
         sa.Column("supplier", sa.String(length=1024), nullable=True),
         sa.Column("licenses", sa.JSON(), nullable=False),
         sa.Column("hashes", sa.JSON(), nullable=False),
-        sa.Column("is_root", sa.Boolean(), nullable=False),
         sa.ForeignKeyConstraint(["scan_sbom_id"], ["scan_sboms.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
@@ -73,47 +70,33 @@ def upgrade() -> None:
         ),
     )
     op.create_index(
-        "ix_scan_sbom_components_scan_sbom_id",
-        "scan_sbom_components",
-        ["scan_sbom_id"],
-    )
-    op.create_index(
         "ix_scan_sbom_components_sbom_name",
         "scan_sbom_components",
         ["scan_sbom_id", "name"],
     )
-    op.create_index("ix_scan_sbom_components_purl", "scan_sbom_components", ["purl"])
-
     op.create_table(
         "scan_sbom_dependencies",
         sa.Column("id", sa.Uuid(as_uuid=True), nullable=False),
         sa.Column("scan_sbom_id", sa.Uuid(as_uuid=True), nullable=False),
+        sa.Column("source_key", sa.String(length=64), nullable=False),
+        sa.Column("target_key", sa.String(length=64), nullable=False),
         sa.Column("source_ref", sa.String(length=2048), nullable=False),
         sa.Column("target_ref", sa.String(length=2048), nullable=False),
         sa.ForeignKeyConstraint(["scan_sbom_id"], ["scan_sboms.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint(
             "scan_sbom_id",
-            "source_ref",
-            "target_ref",
+            "source_key",
+            "target_key",
             name="uq_scan_sbom_dependencies_edge",
         ),
-    )
-    op.create_index(
-        "ix_scan_sbom_dependencies_scan_sbom_id",
-        "scan_sbom_dependencies",
-        ["scan_sbom_id"],
     )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_scan_sbom_dependencies_scan_sbom_id", table_name="scan_sbom_dependencies")
     op.drop_table("scan_sbom_dependencies")
-    op.drop_index("ix_scan_sbom_components_purl", table_name="scan_sbom_components")
     op.drop_index("ix_scan_sbom_components_sbom_name", table_name="scan_sbom_components")
-    op.drop_index("ix_scan_sbom_components_scan_sbom_id", table_name="scan_sbom_components")
     op.drop_table("scan_sbom_components")
-    op.drop_index("ix_scan_sboms_scan_job_id", table_name="scan_sboms")
     op.drop_index("ix_scan_sboms_repository_id", table_name="scan_sboms")
     op.drop_index("ix_scan_sboms_tenant_id", table_name="scan_sboms")
     op.drop_table("scan_sboms")

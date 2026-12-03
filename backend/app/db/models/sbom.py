@@ -1,10 +1,8 @@
 import uuid
 from datetime import datetime
-from typing import Any
 
 from sqlalchemy import (
     BigInteger,
-    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -41,7 +39,6 @@ class ScanSBOM(Base):
         Uuid(as_uuid=True),
         ForeignKey("scan_jobs.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     commit_sha: Mapped[str] = mapped_column(String(40), nullable=False)
     generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -67,7 +64,6 @@ class ScanSBOMComponent(Base):
             name="uq_scan_sbom_components_sbom_key",
         ),
         Index("ix_scan_sbom_components_sbom_name", "scan_sbom_id", "name"),
-        Index("ix_scan_sbom_components_purl", "purl"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -75,7 +71,6 @@ class ScanSBOMComponent(Base):
         Uuid(as_uuid=True),
         ForeignKey("scan_sboms.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     component_key: Mapped[str] = mapped_column(String(64), nullable=False)
     bom_ref: Mapped[str | None] = mapped_column(String(2048), nullable=True)
@@ -86,7 +81,6 @@ class ScanSBOMComponent(Base):
     supplier: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     licenses: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     hashes: Mapped[list[dict[str, str]]] = mapped_column(JSON, nullable=False, default=list)
-    is_root: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class ScanSBOMDependency(Base):
@@ -94,8 +88,8 @@ class ScanSBOMDependency(Base):
     __table_args__ = (
         UniqueConstraint(
             "scan_sbom_id",
-            "source_ref",
-            "target_ref",
+            "source_key",
+            "target_key",
             name="uq_scan_sbom_dependencies_edge",
         ),
     )
@@ -105,7 +99,8 @@ class ScanSBOMDependency(Base):
         Uuid(as_uuid=True),
         ForeignKey("scan_sboms.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
+    source_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(64), nullable=False)
     source_ref: Mapped[str] = mapped_column(String(2048), nullable=False)
     target_ref: Mapped[str] = mapped_column(String(2048), nullable=False)

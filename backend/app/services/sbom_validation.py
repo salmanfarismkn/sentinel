@@ -100,6 +100,8 @@ def _component(value: Any) -> dict[str, Any]:
         raise InvalidSBOM
     bom_ref = _optional_text(value.get("bom-ref"), limit=2048)
     purl = _optional_text(value.get("purl"), limit=2048)
+    if purl is not None and len(purl.encode("utf-8")) > 2000:
+        raise InvalidSBOM
     return {
         "bom_ref": bom_ref,
         "name": _required_text(value.get("name"), limit=1024),
@@ -152,10 +154,15 @@ def _syft_version(metadata: Mapping[str, Any]) -> str:
     raise InvalidSBOM
 
 
-def normalize_sbom(content: bytes) -> NormalizedSBOM:
+def normalize_sbom(
+    content: bytes,
+    *,
+    max_components: int = 250_000,
+    max_dependencies: int = 500_000,
+) -> NormalizedSBOM:
     try:
         document = json.loads(content)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise InvalidSBOM from error
     if not isinstance(document, dict):
         raise InvalidSBOM
@@ -171,7 +178,12 @@ def normalize_sbom(content: bytes) -> NormalizedSBOM:
         raise InvalidSBOM
     components_data = document.get("components", [])
     dependencies_data = document.get("dependencies", [])
-    if not isinstance(components_data, list) or not isinstance(dependencies_data, list):
+    if (
+        not isinstance(components_data, list)
+        or not isinstance(dependencies_data, list)
+        or len(components_data) > max_components
+        or len(dependencies_data) > max_dependencies
+    ):
         raise InvalidSBOM
 
     components_by_key: dict[str, NormalizedComponent] = {}
@@ -195,12 +207,17 @@ def normalize_sbom(content: bytes) -> NormalizedSBOM:
             components_by_key[key] = normalized
         else:
             normalized.licenses = sorted(set(normalized.licenses) | set(component["licenses"]))
-            normalized.hashes = sorted(
-                {tuple(item.items()) for item in normalized.hashes + component["hashes"]}
-            )
+            if normalized.bom_ref is None:
+                normalized.bom_ref = component["bom_ref"]
+            if normalized.supplier is None:
+                normalized.supplier = component["supplier"]
+            hashes = {
+                (item["algorithm"], item["value"])
+                for item in normalized.hashes + component["hashes"]
+            }
             normalized.hashes = [
                 {"algorithm": algorithm, "value": digest}
-                for algorithm, digest in normalized.hashes
+                for algorithm, digest in sorted(hashes)
             ]
         reference = component["bom_ref"]
         if reference is not None:
