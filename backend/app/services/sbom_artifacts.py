@@ -28,7 +28,7 @@ def _root(*, create: bool) -> Path:
     if not root.exists() or not root.is_dir() or root.is_symlink():
         raise ArtifactStorageError
     resolved = root.resolve(strict=True)
-    if os.name != "nt":
+    if create and os.name != "nt":
         os.chmod(resolved, 0o700)
     return resolved
 
