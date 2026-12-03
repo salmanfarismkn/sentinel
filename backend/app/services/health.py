@@ -18,7 +18,12 @@ def check_redis() -> None:
 
 @lru_cache
 def get_redis_client() -> Redis:
-    return Redis.from_url(get_settings().redis_url, decode_responses=True)
+    return Redis.from_url(
+        get_settings().redis_url,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
 
 
 def close_redis() -> None:

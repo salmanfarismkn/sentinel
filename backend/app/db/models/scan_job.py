@@ -6,6 +6,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -43,6 +44,7 @@ class ScanJob(Base):
             "scan_profile",
             name="uq_scan_jobs_repository_commit_profile",
         ),
+        Index("ix_scan_jobs_state_lease", "state", "lease_expires_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -89,6 +91,7 @@ class ScanJob(Base):
 
 class ScanJobOutbox(Base):
     __tablename__ = "scan_job_outbox"
+    __table_args__ = (Index("ix_scan_job_outbox_pending", "published_at", "available_at"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     scan_job_id: Mapped[uuid.UUID] = mapped_column(

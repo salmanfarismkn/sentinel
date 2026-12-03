@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +30,21 @@ class Settings(BaseSettings):
     scan_outbox_batch_size: int = Field(default=100, ge=1, le=1000)
     scan_worker_heartbeat_interval_seconds: int = Field(default=10, ge=1, le=300)
     scan_worker_heartbeat_ttl_seconds: int = Field(default=30, ge=2, le=900)
+    scan_workspace_dir: str | None = None
+    sbom_artifact_dir: str | None = None
+    git_executable: str = "git"
+    syft_executable: str = "syft"
+    scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)
+    scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    scan_max_repository_size_bytes: int = Field(default=1_073_741_824, ge=1)
+    scan_max_sbom_size_bytes: int = Field(default=104_857_600, ge=1)
+    scan_tool_parallelism: int = Field(default=2, ge=1, le=32)
+
+    @model_validator(mode="after")
+    def validate_worker_heartbeat_timing(self) -> "Settings":
+        if self.scan_worker_heartbeat_ttl_seconds <= self.scan_worker_heartbeat_interval_seconds:
+            raise ValueError("Worker heartbeat TTL must exceed its write interval")
+        return self
 
 
 @lru_cache

@@ -1,0 +1,45 @@
+import signal
+from threading import Event
+
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.config import get_settings
+from app.core.logging import configure_logging, get_logger
+from app.db.session import close_database, get_session_factory
+from app.services.health import close_redis
+from app.services.scan_jobs import dispatch_due_outbox, recover_abandoned_jobs
+from app.workers.tasks import enqueue_scan_job
+
+configure_logging()
+logger = get_logger(__name__)
+_shutdown = Event()
+
+
+def request_shutdown(_signum: int, _frame: object) -> None:
+    del _signum, _frame
+    _shutdown.set()
+
+
+def run_dispatcher() -> None:
+    settings = get_settings()
+    session_factory = get_session_factory()
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
+    logger.info("scan_outbox_dispatcher_started")
+    try:
+        while not _shutdown.is_set():
+            try:
+                recover_abandoned_jobs(session_factory)
+                dispatch_due_outbox(session_factory, enqueue=enqueue_scan_job)
+            except (SQLAlchemyError, RedisError):
+                logger.error("scan_outbox_dispatch_cycle_failed")
+            _shutdown.wait(settings.scan_outbox_poll_interval_seconds)
+    finally:
+        close_database()
+        close_redis()
+        logger.info("scan_outbox_dispatcher_stopped")
+
+
+if __name__ == "__main__":
+    run_dispatcher()

@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import uuid
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -20,12 +21,14 @@ from app.db.models import (
     RepositoryVisibility,
     Role,
     ScanJob,
+    ScanJobOutbox,
     ScanJobState,
     Tenant,
     User,
 )
 from app.integrations.github.dependencies import get_github_transport
 from app.services.auth import hash_password, issue_access_token
+from app.services.scan_jobs import dispatch_due_outbox
 
 WEBHOOK_SECRET = "test-webhook-secret-that-is-at-least-32-characters"
 GITHUB_TOKEN = "ghp_example_token_that_must_never_be_returned"
@@ -96,13 +99,8 @@ def post_webhook(
 def test_valid_push_delivery_is_deduplicated_and_new_commit_queues_new_job(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     create_tenant_repository(database_engine)
-    queued: list[uuid.UUID] = []
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
 
     first = post_webhook(client, delivery_id="delivery-push-a", payload=push_payload())
     assert first.status_code == 202, first.text
@@ -110,13 +108,11 @@ def test_valid_push_delivery_is_deduplicated_and_new_commit_queues_new_job(
     assert first_result["accepted"] is True
     assert first_result["duplicate"] is False
     assert first_result["scan_job_id"]
-    assert len(queued) == 1
 
     replay = post_webhook(client, delivery_id="delivery-push-a", payload=push_payload())
     assert replay.status_code == 202, replay.text
     assert replay.json()["duplicate"] is True
     assert replay.json()["scan_job_id"] == first_result["scan_job_id"]
-    assert len(queued) == 1
 
     with Session(database_engine) as db:
         assert db.scalar(select(func.count()).select_from(ScanJob)) == 1
@@ -128,7 +124,8 @@ def test_valid_push_delivery_is_deduplicated_and_new_commit_queues_new_job(
         assert job.commit_sha == COMMIT_A
         assert job.branch == "main"
         assert job.scan_profile == "default"
-        assert job.state == ScanJobState.ENQUEUED
+        assert job.state == ScanJobState.QUEUED
+        assert db.scalar(select(func.count()).select_from(ScanJobOutbox)) == 1
 
     different_commit = post_webhook(
         client,
@@ -137,9 +134,9 @@ def test_valid_push_delivery_is_deduplicated_and_new_commit_queues_new_job(
     )
     assert different_commit.status_code == 202, different_commit.text
     assert different_commit.json()["scan_job_id"] != first_result["scan_job_id"]
-    assert len(queued) == 2
     with Session(database_engine) as db:
         assert db.scalar(select(func.count()).select_from(ScanJob)) == 2
+        assert db.scalar(select(func.count()).select_from(ScanJobOutbox)) == 2
 
 
 def test_invalid_signature_is_rejected_without_recording_delivery(
@@ -183,13 +180,8 @@ def test_unsupported_or_malformed_webhooks_are_rejected(
 def test_pull_request_webhook_extracts_head_commit_and_branch(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     create_tenant_repository(database_engine)
-    queued: list[uuid.UUID] = []
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
     payload = {
         "action": "synchronize",
         "number": 42,
@@ -213,80 +205,77 @@ def test_pull_request_webhook_extracts_head_commit_and_branch(
         assert job.branch == "feature/security"
         assert job.pull_request_number == 42
         assert job.source_event == "pull_request"
-    assert len(queued) == 1
 
 
 def test_delivery_idempotency_also_deduplicates_distinct_deliveries_for_same_commit(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     create_tenant_repository(database_engine)
-    queued: list[uuid.UUID] = []
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
     first = post_webhook(client, delivery_id="delivery-same-commit-a", payload=push_payload())
     second = post_webhook(client, delivery_id="delivery-same-commit-b", payload=push_payload())
     assert first.status_code == 202
     assert second.status_code == 202
     assert second.json()["duplicate"] is False
     assert second.json()["scan_job_id"] == first.json()["scan_job_id"]
-    assert len(queued) == 1
     with Session(database_engine) as db:
         assert db.scalar(select(func.count()).select_from(ScanJob)) == 1
         assert db.scalar(select(func.count()).select_from(GitHubWebhookDelivery)) == 2
+        assert db.scalar(select(func.count()).select_from(ScanJobOutbox)) == 1
 
 
-def test_queue_failure_keeps_durable_job_pending_for_webhook_retry(
+def test_transactional_outbox_retries_queue_failure_without_losing_job(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from redis.exceptions import ConnectionError as RedisConnectionError
-
     create_tenant_repository(database_engine)
-    queued: list[uuid.UUID] = []
-    attempts = 0
-
-    def enqueue(scan_job_id: uuid.UUID) -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise RedisConnectionError("redis unavailable")
-        queued.append(scan_job_id)
-
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", enqueue)
     first = post_webhook(client, delivery_id="delivery-retry", payload=push_payload())
-    assert first.status_code == 503
-    with Session(database_engine) as db:
-        job = db.scalar(select(ScanJob))
-        assert job is not None
-        assert job.state == ScanJobState.PENDING
+    assert first.status_code == 202
+    job_id = uuid.UUID(first.json()["scan_job_id"])
+    assert post_webhook(
+        client,
+        delivery_id="delivery-retry",
+        payload=push_payload(),
+    ).json()["duplicate"] is True
 
-    retry = post_webhook(client, delivery_id="delivery-retry", payload=push_payload())
-    assert retry.status_code == 202
-    assert retry.json()["duplicate"] is True
-    assert attempts == 2
-    assert queued == [uuid.UUID(retry.json()["scan_job_id"])]
+    enqueued: list[uuid.UUID] = []
+
+    def fail_enqueue(_scan_job_id: uuid.UUID) -> None:
+        del _scan_job_id
+        raise OSError("Redis unavailable")
+
+    from sqlalchemy.orm import sessionmaker
+
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    assert dispatch_due_outbox(factory, enqueue=fail_enqueue) == 0
     with Session(database_engine) as db:
-        job = db.scalar(select(ScanJob))
+        job = db.get(ScanJob, job_id)
         assert job is not None
-        assert job.state == ScanJobState.ENQUEUED
+        assert job.state == ScanJobState.QUEUED
+        outbox = db.scalar(select(ScanJobOutbox).where(ScanJobOutbox.scan_job_id == job_id))
+        assert outbox is not None
+        assert outbox.published_at is None
+        assert outbox.publish_attempts == 1
+        retry_time = outbox.available_at + timedelta(seconds=1)
+
+    assert dispatch_due_outbox(
+        factory,
+        enqueue=enqueued.append,
+        now=retry_time,
+    ) == 1
+    assert enqueued == [job_id]
+    with Session(database_engine) as db:
+        outbox = db.scalar(select(ScanJobOutbox).where(ScanJobOutbox.scan_job_id == job_id))
+        assert outbox is not None
+        assert outbox.published_at is not None
+        assert outbox.publish_attempts == 2
 
 
 def test_deleted_branch_and_non_triggering_pull_request_are_recorded_without_jobs(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     create_tenant_repository(database_engine)
-    queued: list[uuid.UUID] = []
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
     deleted = post_webhook(
         client,
         delivery_id="delivery-branch-deleted",
@@ -315,7 +304,6 @@ def test_deleted_branch_and_non_triggering_pull_request_are_recorded_without_job
     )
     assert closed.status_code == 202
     assert closed.json()["accepted"] is False
-    assert queued == []
     with Session(database_engine) as db:
         assert db.scalar(select(func.count()).select_from(ScanJob)) == 0
         assert db.scalar(select(func.count()).select_from(GitHubWebhookDelivery)) == 2
@@ -324,7 +312,6 @@ def test_deleted_branch_and_non_triggering_pull_request_are_recorded_without_job
 def test_webhook_fans_out_to_each_tenant_associated_with_github_repository(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, first_tenant_id, _, _ = create_tenant_repository(database_engine)
     with Session(database_engine) as db:
@@ -346,38 +333,29 @@ def test_webhook_fans_out_to_each_tenant_associated_with_github_repository(
         db.commit()
         second_tenant_id = second_tenant.id
 
-    queued: list[uuid.UUID] = []
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", queued.append)
     first = post_webhook(client, delivery_id="delivery-multi-tenant", payload=push_payload())
     assert first.status_code == 202, first.text
     result = first.json()
     assert result["accepted"] is True
     assert len(result["scan_job_ids"]) == 2
     assert result["scan_job_id"] == result["scan_job_ids"][0]
-    assert len(queued) == 2
 
     replay = post_webhook(client, delivery_id="delivery-multi-tenant", payload=push_payload())
     assert replay.status_code == 202
     assert replay.json()["scan_job_ids"] == result["scan_job_ids"]
-    assert len(queued) == 2
 
     with Session(database_engine) as db:
         jobs = list(db.scalars(select(ScanJob).order_by(ScanJob.tenant_id)))
         assert len(jobs) == 2
         assert {job.tenant_id for job in jobs} == {first_tenant_id, second_tenant_id}
+        assert db.scalar(select(func.count()).select_from(ScanJobOutbox)) == 2
 
 
 def test_scan_job_database_constraint_rejects_duplicate_repository_commit_profile(
     client: TestClient,
     database_engine,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _, tenant_id, repository_id, _ = create_tenant_repository(database_engine)
-    from app.integrations.github import routes
-
-    monkeypatch.setattr(routes, "enqueue_scan_job", lambda _job_id: None)
     response = post_webhook(client, delivery_id="delivery-db-constraint", payload=push_payload())
     assert response.status_code == 202
     with Session(database_engine) as db:

@@ -1,10 +1,10 @@
 # Sentinel
 
 Sentinel is an enterprise software supply-chain security and risk intelligence
-platform. This repository currently contains the Phase 0 development foundation:
-the API, frontend, PostgreSQL, Redis, a Dramatiq worker, tenant-aware identity,
-repository registration, audit events, and database migrations. Scanner and
-security analysis features are not implemented yet.
+platform. This repository contains the API, frontend, PostgreSQL, Redis,
+Dramatiq workers, tenant-aware identity, repository registration, GitHub
+integration, audit events, and durable scan-job orchestration. Scanner
+execution and security analysis are not implemented yet.
 
 ## Requirements
 
@@ -29,9 +29,10 @@ images. Once the services are healthy:
 - OpenAPI documentation: <http://localhost:8000/docs>
 
 The API readiness response reports PostgreSQL and Redis independently. The
-`migrate` service runs `alembic upgrade head` before the API and worker start.
-The worker listens to the `default` Dramatiq queue; its `worker_probe` actor is
-an infrastructure smoke-test actor, not a scan implementation.
+`migrate` service runs `alembic upgrade head` before the API, worker, and
+outbox dispatcher start. The API, Dramatiq worker, and outbox dispatcher run as
+separate processes. The worker listens to the `default` queue; its
+`worker_probe` actor is an infrastructure smoke-test actor.
 
 The sample JWT signing key is for local development only. Generate a unique
 value before starting any shared deployment and put it in `.env` as
@@ -92,12 +93,56 @@ unmodified request body, records GitHub delivery IDs, and creates a durable scan
 job for the immutable commit SHA. Repeated deliveries and repeated repository /
 commit / `default` profile combinations do not create duplicate jobs. When a
 GitHub repository is associated with more than one tenant, one tenant-scoped
-job is queued for each association. Webhook
-handling does not clone repositories or execute repository code. A worker
-places accepted jobs in the queue; scanner execution is not implemented yet.
+job is created for each association. Webhook handling does not clone
+repositories or execute repository code.
 
 GitHub API rate limits return `429` and include a safe `Retry-After` value when
 GitHub supplies one. Revoked or expired tokens return `401`.
+
+### Scan job orchestration
+
+Job state is stored in PostgreSQL; queue messages contain only the job UUID.
+Job creation and a `scan_job_outbox` record commit in the same transaction. The
+separate dispatcher publishes due outbox rows to Redis/Dramatiq and marks them
+published only after enqueue succeeds. A crash between enqueue and that commit
+can cause redelivery, so worker claims and state transitions are conditional and
+idempotent. The dispatcher retries failed publication and recovers expired
+worker leases.
+
+Lifecycle states are `queued`, `running`, `retrying`, `completed`, `failed`,
+and `cancelled`. Execution failures retry up to the configured per-job attempt
+limit with capped exponential backoff. Dramatiq applies the configured actor
+time limit and a worker crash leaves a lease that the dispatcher recovers.
+Future scanner subprocesses must also enforce their own process-level timeout.
+Each execution stage records its attempt, state, timestamps, duration, and a
+sanitized error code. Workers use a private temporary directory and remove it
+when execution ends. Running jobs cannot be cancelled; queued or retrying jobs
+can be cancelled safely.
+
+Scanner adapters are deliberately not installed. Until an executor is
+implemented, a dispatched job records `scanner_pipeline_unavailable`, retries
+within its configured bound, and then fails rather than reporting a fake
+successful scan.
+
+```text
+POST /api/v1/tenants/{tenant_id}/repositories/{repository_id}/scan-jobs
+GET  /api/v1/tenants/{tenant_id}/scan-jobs
+GET  /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}
+POST /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/retry
+POST /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/cancel
+GET  /health/worker
+```
+
+Job creation requires an owner, admin, security analyst, or developer role.
+Listing and status reads are tenant-scoped. Retry and cancel require an owner,
+admin, or security analyst. `/health/worker` reports whether a worker heartbeat
+is present in Redis; API readiness remains separately available at
+`/health/ready`.
+
+Worker and dispatcher settings are centralized under `SENTINEL_` in
+`backend/app/core/config.py`. `.env.example` lists timeout, retry, outbox poll,
+recovery lease, and worker heartbeat defaults. Compose gives the Dramatiq
+worker a graceful-shutdown window before forced termination.
 
 Check service and migration status:
 

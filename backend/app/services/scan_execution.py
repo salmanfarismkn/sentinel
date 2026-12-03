@@ -1,10 +1,8 @@
-import os
 import re
-import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from pathlib import Path
 from uuid import UUID
 
@@ -16,6 +14,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.models import (
     Repository,
+    RepositoryProvider,
     RepositoryStatus,
     ScanJob,
     ScanJobStage,
@@ -23,6 +22,7 @@ from app.db.models import (
     ScanJobState,
 )
 from app.services.scan_jobs import add_outbox_message, retry_delay, utc_now
+from app.services.scan_workspaces import cleanup_scan_workspace, create_scan_workspace
 
 logger = get_logger(__name__)
 _STAGE_NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$")
@@ -38,6 +38,9 @@ class ScanJobSnapshot:
     id: UUID
     tenant_id: UUID
     repository_id: UUID
+    repository_provider: RepositoryProvider
+    repository_full_name: str
+    external_repository_id: str
     commit_sha: str
     branch: str
     scan_profile: str
@@ -57,6 +60,10 @@ class ScanExecutionContext:
         self.attempt_number = attempt_number
         self.workspace = workspace
         self._session_factory = session_factory
+
+    @property
+    def session_factory(self) -> sessionmaker[Session]:
+        return self._session_factory
 
     def run_stage(self, name: str, action: Callable[[Path], None]) -> None:
         if not _STAGE_NAME.fullmatch(name):
@@ -79,11 +86,13 @@ class ScanExecutionContext:
         try:
             action(self.workspace)
         except BaseException as error:
-            error_code = (
-                "stage_interrupted"
-                if isinstance(error, (Interrupt, KeyboardInterrupt, SystemExit))
-                else "stage_failed"
-            )
+            error_code = getattr(error, "error_code", None)
+            if not isinstance(error_code, str) or not _ERROR_CODE.fullmatch(error_code):
+                error_code = (
+                    "stage_interrupted"
+                    if isinstance(error, (Interrupt, KeyboardInterrupt, SystemExit))
+                    else "stage_failed"
+                )
             with self._session_factory() as db:
                 db.execute(
                     update(ScanJobStage)
@@ -112,8 +121,9 @@ class ScanExecutionContext:
 
 
 def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> None:
-    del job, context
-    raise ScanPipelineUnavailable
+    from app.services.scan_pipeline import execute_scan_job as run_scan_pipeline
+
+    run_scan_pipeline(job, context)
 
 
 def process_scan_job(
@@ -153,10 +163,23 @@ def process_scan_job(
             logger.error("scan_job_repository_scope_invalid", scan_job_id=str(scan_job_id))
             return
 
+        if not re.fullmatch(r"[0-9a-f]{40}", job.commit_sha):
+            if job.state in (ScanJobState.QUEUED, ScanJobState.RETRYING):
+                job.state = ScanJobState.FAILED
+                job.last_error_code = "invalid_commit_reference"
+                job.completed_at = now
+                job.next_attempt_at = None
+                db.commit()
+            return
+
         if job.state not in (ScanJobState.QUEUED, ScanJobState.RETRYING):
             return
-        if job.next_attempt_at is not None and job.next_attempt_at > now:
-            return
+        retry_at = job.next_attempt_at
+        if retry_at is not None:
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            if retry_at > now:
+                return
 
         attempt = job.attempt_count + 1
         result = db.execute(
@@ -181,6 +204,9 @@ def process_scan_job(
             id=job.id,
             tenant_id=job.tenant_id,
             repository_id=job.repository_id,
+            repository_provider=repository.provider,
+            repository_full_name=repository.full_name,
+            external_repository_id=repository.external_repository_id,
             commit_sha=job.commit_sha,
             branch=job.branch,
             scan_profile=job.scan_profile,
@@ -188,40 +214,40 @@ def process_scan_job(
         )
         db.commit()
 
+    failure_code: str | None = None
+    workspace: Path | None = None
     try:
-        with tempfile.TemporaryDirectory(prefix="sentinel-scan-") as directory:
-            workspace = Path(directory)
-            os.chmod(workspace, 0o700)
-            context = ScanExecutionContext(
-                scan_job_id=scan_job_id,
-                attempt_number=attempt,
-                workspace=workspace,
-                session_factory=session_factory,
-            )
-            executor(snapshot, context)
+        workspace = create_scan_workspace(scan_job_id, attempt)
+        context = ScanExecutionContext(
+            scan_job_id=scan_job_id,
+            attempt_number=attempt,
+            workspace=workspace,
+            session_factory=session_factory,
+        )
+        executor(snapshot, context)
     except Interrupt:
-        _finish_failed_attempt(
-            scan_job_id,
-            attempt=attempt,
-            error_code="execution_timeout",
-            session_factory=session_factory,
-        )
+        failure_code = "execution_timeout"
     except Exception as error:
-        error_code = getattr(error, "error_code", "execution_failed")
-        if not isinstance(error_code, str) or not _ERROR_CODE.fullmatch(error_code):
-            error_code = "execution_failed"
-        _finish_failed_attempt(
-            scan_job_id,
-            attempt=attempt,
-            error_code=error_code,
-            session_factory=session_factory,
-        )
+        failure_code = getattr(error, "error_code", "execution_failed")
+        if not isinstance(failure_code, str) or not _ERROR_CODE.fullmatch(failure_code):
+            failure_code = "execution_failed"
         logger.warning(
             "scan_job_execution_failed",
             scan_job_id=str(scan_job_id),
             attempt=attempt,
-            error_code=error_code,
+            error_code=failure_code,
             error_type=type(error).__name__,
+        )
+    finally:
+        if workspace is not None and not cleanup_scan_workspace(scan_job_id, attempt):
+            failure_code = "workspace_cleanup_failed"
+
+    if failure_code is not None:
+        _finish_failed_attempt(
+            scan_job_id,
+            attempt=attempt,
+            error_code=failure_code,
+            session_factory=session_factory,
         )
     else:
         with session_factory() as db:
@@ -256,9 +282,22 @@ def _finish_failed_attempt(
         job = db.scalar(select(ScanJob).where(ScanJob.id == scan_job_id).with_for_update())
         if job is None or job.state != ScanJobState.RUNNING or job.attempt_count != attempt:
             return
+        db.execute(
+            update(ScanJobStage)
+            .where(
+                ScanJobStage.scan_job_id == job.id,
+                ScanJobStage.attempt_number == attempt,
+                ScanJobStage.state == ScanJobStageState.RUNNING,
+            )
+            .values(
+                state=ScanJobStageState.FAILED,
+                completed_at=now,
+                error_code=error_code,
+            )
+        )
         job.last_error_code = error_code
         job.lease_expires_at = None
-        if attempt >= job.max_attempts:
+        if attempt >= job.max_attempts or error_code == "workspace_cleanup_failed":
             job.state = ScanJobState.FAILED
             job.completed_at = now
             job.next_attempt_at = None

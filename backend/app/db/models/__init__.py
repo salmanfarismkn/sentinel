@@ -21,6 +21,7 @@ from app.db.models.scan_job import (
     ScanJobStageState,
     ScanJobState,
 )
+from app.db.models.sbom import ScanSBOM, ScanSBOMComponent, ScanSBOMDependency
 
 __all__ = [
     "AuditEvent",
@@ -41,6 +42,9 @@ __all__ = [
     "ScanJobStage",
     "ScanJobStageState",
     "ScanJobState",
+    "ScanSBOM",
+    "ScanSBOMComponent",
+    "ScanSBOMDependency",
     "Tenant",
     "User",
 ]

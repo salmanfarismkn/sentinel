@@ -13,7 +13,6 @@ from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import ADMIN_ROLES, get_current_user, require_tenant_roles
 from app.core import config
-from app.core.logging import get_logger
 from app.db.models import (
     GitHubConnection,
     GitHubCredentialType,
@@ -41,14 +40,12 @@ from app.integrations.github.schemas import (
 from app.integrations.github.webhooks import (
     InvalidWebhookPayload,
     UnsupportedGitHubEvent,
-    WebhookResult,
     parse_scan_target,
     receive_webhook,
 )
 from app.repositories.audit import record_audit_event
 from app.schemas.repository import RepositoryResponse
 
-logger = get_logger(__name__)
 router = APIRouter(tags=["github"])
 _SIGNATURE_PATTERN = re.compile(r"^sha256=[0-9a-fA-F]{64}$")
 _SUPPORTED_EVENTS = {"push", "pull_request"}

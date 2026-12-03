@@ -6,6 +6,8 @@ from fastapi import FastAPI
 from app.api.routes.auth import router as auth_router
 from app.api.routes.health import router as health_router
 from app.api.routes.repositories import router as repositories_router
+from app.api.routes.scan_jobs import router as scan_jobs_router
+from app.api.routes.sboms import router as sboms_router
 from app.api.routes.tenants import router as tenants_router
 from app.integrations.github.routes import router as github_router
 from app.core.logging import configure_logging, get_logger
@@ -38,6 +40,8 @@ def create_app() -> FastAPI:
     application.include_router(tenants_router)
     application.include_router(github_router)
     application.include_router(repositories_router)
+    application.include_router(scan_jobs_router)
+    application.include_router(sboms_router)
     return application
 
 

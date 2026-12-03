@@ -48,9 +48,13 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    environment:
+      SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
+    volumes:
+      - sbom_artifacts:/var/lib/sentinel/artifacts:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -74,13 +78,66 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
-    command: ["dramatiq", "app.workers.tasks", "--processes", "1", "--threads", "4"]
+    environment:
+      SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
+      SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+    command:
+      [
+        "dramatiq",
+        "app.workers.tasks",
+        "--processes",
+        "1",
+        "--threads",
+        "4",
+        "--worker-shutdown-timeout",
+        "600000",
+      ]
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=2g,mode=1777
+    volumes:
+      - sbom_artifacts:/var/lib/sentinel/artifacts
+    stop_grace_period: 11m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from app.workers.health import worker_heartbeat_count; raise SystemExit(0 if worker_heartbeat_count() else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  dispatcher:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env
+    command: ["python", "-m", "app.workers.dispatcher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
 
   frontend:
     build:
@@ -102,3 +159,4 @@ volumes:
   postgres_data:
   redis_data:
   frontend_node_modules:
+  sbom_artifacts:

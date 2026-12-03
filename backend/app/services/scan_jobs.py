@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -10,11 +10,13 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.models import (
     Repository,
-    RepositoryStatus,
     ScanJob,
     ScanJobOutbox,
+    ScanJobStage,
+    ScanJobStageState,
     ScanJobState,
 )
+from app.services.scan_workspaces import cleanup_scan_workspace
 
 logger = get_logger(__name__)
 
@@ -25,8 +27,12 @@ def utc_now() -> datetime:
 
 def retry_delay(attempt_number: int) -> int:
     settings = get_settings()
-    delay = settings.scan_job_retry_base_seconds * (2 ** max(0, attempt_number - 1))
-    return min(delay, settings.scan_job_retry_max_seconds)
+    delay = min(settings.scan_job_retry_base_seconds, settings.scan_job_retry_max_seconds)
+    for _ in range(max(0, attempt_number - 1)):
+        if delay >= settings.scan_job_retry_max_seconds:
+            break
+        delay = min(delay * 2, settings.scan_job_retry_max_seconds)
+    return delay
 
 
 def add_outbox_message(db: Session, *, scan_job_id: UUID, available_at: datetime | None = None) -> None:
@@ -152,15 +158,35 @@ def recover_abandoned_jobs(
             )
         )
         for job in jobs:
-            job.last_error_code = "worker_lost"
+            workspace_removed = cleanup_scan_workspace(job.id, job.attempt_count)
+            db.execute(
+                update(ScanJobStage)
+                .where(
+                    ScanJobStage.scan_job_id == job.id,
+                    ScanJobStage.attempt_number == job.attempt_count,
+                    ScanJobStage.state == ScanJobStageState.RUNNING,
+                )
+                .values(
+                    state=ScanJobStageState.FAILED,
+                    completed_at=recovery_time,
+                    error_code="worker_lost",
+                )
+            )
             job.lease_expires_at = None
-            if job.attempt_count >= job.max_attempts:
+            if not workspace_removed:
                 job.state = ScanJobState.FAILED
+                job.last_error_code = "workspace_cleanup_failed"
+                job.completed_at = recovery_time
+                job.next_attempt_at = None
+            elif job.attempt_count >= job.max_attempts:
+                job.state = ScanJobState.FAILED
+                job.last_error_code = "worker_lost"
                 job.completed_at = recovery_time
                 job.next_attempt_at = None
             else:
                 next_attempt = recovery_time + timedelta(seconds=retry_delay(job.attempt_count))
                 job.state = ScanJobState.RETRYING
+                job.last_error_code = "worker_lost"
                 job.next_attempt_at = next_attempt
                 add_outbox_message(db, scan_job_id=job.id, available_at=next_attempt)
             recovered += 1

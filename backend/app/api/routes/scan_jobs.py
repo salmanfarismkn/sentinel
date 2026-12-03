@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import READ_ROLES, get_current_user, require_tenant_roles
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.models import (
     Membership,
@@ -34,7 +35,7 @@ def _job_response(db: Session, job: ScanJob) -> ScanJobResponse:
         db.scalars(
             select(ScanJobStage)
             .where(ScanJobStage.scan_job_id == job.id)
-            .order_by(ScanJobStage.attempt_number, ScanJobStage.started_at)
+            .order_by(ScanJobStage.attempt_number, ScanJobStage.started_at, ScanJobStage.stage_name)
         )
     )
     return ScanJobResponse(
@@ -186,7 +187,7 @@ def retry_scan_job(
         )
 
     job.state = ScanJobState.QUEUED
-    job.attempt_count = 0
+    job.max_attempts = job.attempt_count + get_settings().scan_job_max_attempts
     job.last_error_code = None
     job.started_at = None
     job.completed_at = None

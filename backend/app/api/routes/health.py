@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.logging import get_logger
 from app.schemas.health import HealthResponse
 from app.services.health import check_database, check_redis
+from app.workers.health import worker_heartbeat_count
 
 router = APIRouter(prefix="/health", tags=["health"])
 logger = get_logger(__name__)
@@ -40,4 +41,18 @@ def readiness(response: Response) -> HealthResponse:
     return HealthResponse(
         status="ok" if is_ready else "not_ready",
         dependencies=dependencies,
+    )
+
+
+@router.get("/worker", response_model=HealthResponse)
+def worker_health(response: Response) -> HealthResponse:
+    try:
+        available = worker_heartbeat_count() > 0
+    except RedisError:
+        available = False
+    if not available:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return HealthResponse(
+        status="ok" if available else "not_ready",
+        dependencies={"worker": "ok" if available else "unavailable"},
     )
