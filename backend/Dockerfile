@@ -7,6 +7,9 @@ ARG SYFT_SHA256_ARM64=8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963
 ARG GRYPE_VERSION=0.122.1
 ARG GRYPE_SHA256_AMD64=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
 ARG GRYPE_SHA256_ARM64=819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da
+ARG GITLEAKS_VERSION=8.30.1
+ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -24,6 +27,11 @@ RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; checksums={
     && tar --no-same-owner -xzf /tmp/grype.tar.gz -C /usr/local/bin grype \
     && rm /tmp/grype.tar.gz \
     && grype version
+
+RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; architectures={'amd64':'x64','arm64':'arm64'}; checksums={'amd64':'${GITLEAKS_SHA256_AMD64}','arm64':'${GITLEAKS_SHA256_ARM64}'}; assert arch in architectures, 'Unsupported Gitleaks architecture'; filename=f'gitleaks_${GITLEAKS_VERSION}_linux_{architectures[arch]}.tar.gz'; data=urllib.request.urlopen(f'https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/{filename}', timeout=60).read(); assert hashlib.sha256(data).hexdigest() == checksums[arch], 'Gitleaks archive checksum mismatch'; open('/tmp/gitleaks.tar.gz','wb').write(data)" \
+    && tar --no-same-owner -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
+    && rm /tmp/gitleaks.tar.gz \
+    && gitleaks version
 
 WORKDIR /app
 

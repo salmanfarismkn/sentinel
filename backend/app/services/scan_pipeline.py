@@ -22,8 +22,13 @@ from app.integrations.github.credentials import (
 )
 from app.scanners.adapters.git import GitCheckoutAdapter
 from app.scanners.adapters.grype import GrypeAdapter
+from app.scanners.adapters.gitleaks import GitleaksAdapter
 from app.scanners.adapters.syft import SyftAdapter
 from app.services.dependency_analysis import create_dependency_comparison
+from app.services.secret_detection import (
+    profile_scans_git_history,
+    scan_repository_for_secrets,
+)
 from app.services.sbom_artifacts import (
     ArtifactStorageError,
     delete_sbom_artifact,
@@ -214,6 +219,7 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
     if job.repository_provider != RepositoryProvider.GITHUB:
         raise GitHubRepositoryUnavailable
 
+    include_git_history = profile_scans_git_history(job.scan_profile)
     repository_path: list[Path] = []
 
     def checkout(_: Path) -> None:
@@ -230,10 +236,22 @@ def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> Non
                 commit_sha=job.commit_sha,
                 token=credential,
                 workspace=context.workspace,
+                include_history=include_git_history,
             )
         )
 
     context.run_stage("checkout", checkout)
+    context.run_stage(
+        "secret_detection",
+        lambda workspace: scan_repository_for_secrets(
+            job=job,
+            repository_path=repository_path[0],
+            workspace=workspace,
+            session_factory=context.session_factory,
+            include_history=include_git_history,
+            adapter=GitleaksAdapter(),
+        ),
+    )
 
     sbom_ids: list[UUID] = []
 

@@ -190,6 +190,33 @@ def test_git_checkout_uses_exact_sha_without_credentials_in_arguments(tmp_path: 
     )
 
 
+def test_git_checkout_fetches_full_history_when_requested(tmp_path: Path) -> None:
+    commit_sha = "d" * 40
+    commands: list[list[str]] = []
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        commands.append(arguments)
+        if arguments[1] == "clone":
+            Path(arguments[-1]).mkdir()
+        if "rev-parse" in arguments:
+            return commit_sha
+        return None
+
+    GitCheckoutAdapter(process_runner=runner).checkout(
+        full_name="acme/service",
+        commit_sha=commit_sha,
+        token="token",
+        workspace=tmp_path,
+        include_history=True,
+    )
+
+    clone_command, fetch_command = commands[:2]
+    assert "--depth=1" not in clone_command
+    assert "--filter=blob:none" not in clone_command
+    assert "--depth=1" not in fetch_command
+    assert commit_sha in fetch_command
+
+
 def test_git_checkout_rejects_path_traversal_before_invoking_git(tmp_path: Path) -> None:
     called = False
 

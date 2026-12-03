@@ -100,6 +100,7 @@ class GitCheckoutAdapter:
         commit_sha: str,
         token: str,
         workspace: Path,
+        include_history: bool = False,
     ) -> Path:
         owner, repository = _validate_repository_name(full_name)
         if not _COMMIT_SHA.fullmatch(commit_sha):
@@ -108,20 +109,30 @@ class GitCheckoutAdapter:
         checkout_path = workspace / "repository"
         repository_url = f"https://github.com/{owner}/{repository}.git"
         environment = _git_environment(workspace, token)
+        clone_arguments = [
+            self._executable,
+            "clone",
+            "--no-checkout",
+            "--single-branch",
+            "--no-tags",
+            "--",
+            repository_url,
+            str(checkout_path),
+        ]
+        fetch_arguments = [
+            self._executable,
+            "-C",
+            str(checkout_path),
+            "fetch",
+        ]
+        if not include_history:
+            clone_arguments.insert(3, "--depth=1")
+            clone_arguments.insert(4, "--filter=blob:none")
+            fetch_arguments.append("--depth=1")
+        fetch_arguments.extend(["origin", commit_sha])
         try:
             self._run(
-                [
-                    self._executable,
-                    "clone",
-                    "--no-checkout",
-                    "--depth=1",
-                    "--filter=blob:none",
-                    "--single-branch",
-                    "--no-tags",
-                    "--",
-                    repository_url,
-                    str(checkout_path),
-                ],
+                clone_arguments,
                 cwd=workspace,
                 env=environment,
                 timeout_seconds=self._timeout_seconds,
@@ -129,15 +140,7 @@ class GitCheckoutAdapter:
                 max_size_bytes=self._max_repository_size_bytes,
             )
             self._run(
-                [
-                    self._executable,
-                    "-C",
-                    str(checkout_path),
-                    "fetch",
-                    "--depth=1",
-                    "origin",
-                    commit_sha,
-                ],
+                fetch_arguments,
                 cwd=workspace,
                 env=environment,
                 timeout_seconds=self._timeout_seconds,

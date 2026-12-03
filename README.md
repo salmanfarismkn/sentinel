@@ -113,8 +113,8 @@ Lifecycle states are `queued`, `running`, `retrying`, `completed`, `failed`,
 and `cancelled`. Execution failures retry up to the configured per-job attempt
 limit with capped exponential backoff. Dramatiq applies the configured actor
 time limit and a worker crash leaves a lease that the dispatcher recovers.
-Future scanner subprocesses must also enforce their own process-level timeout.
-Each execution stage records its attempt, state, timestamps, duration, and a
+Scanner adapters also enforce process-level timeouts and output limits. Each
+execution stage records its attempt, state, timestamps, duration, and a
 sanitized error code. Workers use a private temporary directory and remove it
 when execution ends. Running jobs cannot be cancelled; queued or retrying jobs
 can be cancelled safely.
@@ -123,9 +123,10 @@ can be cancelled safely.
 
 The worker obtains the tenant's encrypted GitHub token, checks repository
 identity and size with GitHub, and checks out the requested immutable commit
-SHA. Checkout uses shallow Git operations and a short-lived authorization
-header; credentials are not placed in the repository URL, command arguments,
-logs, or persistent Git configuration. Git hooks, system/global Git
+SHA. Checkout is shallow by default; Git-history secret-scanning profiles use
+a complete checkout. Both use a short-lived authorization header; credentials
+are not placed in the repository URL, command arguments, logs, or persistent
+Git configuration. Git hooks, system/global Git
 configuration, LFS smudging, file/ext protocols, and submodule recursion are
 disabled. The worker does not execute repository scripts. Syft scans only the
 checked-out directory and writes CycloneDX JSON.
@@ -156,6 +157,37 @@ SBOM download, component listing, and dependency listing are tenant-scoped and
 require an authenticated tenant member. The raw artifact is returned as
 CycloneDX JSON; list endpoints expose normalized metadata with bounded
 pagination.
+
+### Secret detection
+
+Every scan runs the pinned Gitleaks CLI against the checked-out repository
+contents. Profiles listed in `SENTINEL_SCAN_GITLEAKS_HISTORY_PROFILES`
+(`history,full` by default) also scan Git history; those profiles use a complete
+history checkout instead of a shallow clone and therefore need more time and
+temporary storage. Gitleaks runs with JSON output, redaction enabled, a bounded
+timeout and output size, and an isolated environment. Its temporary report is
+deleted immediately after parsing and is never logged or stored as an artifact.
+
+Sentinel stores only normalized metadata: rule, sanitized relative path, line,
+commit, timestamp, a metadata-derived fingerprint, and fixed redacted evidence.
+Raw match and secret fields from scanner output are discarded. Findings are
+deduplicated and retain per-scan occurrences; a missing finding on a later
+successful scan becomes `RESOLVED`. Suppression records a justification and
+actor without deleting the finding or its occurrence history.
+
+Secret findings and history are restricted to `OWNER`, `ADMIN`, and
+`SECURITY_ANALYST` members. Response schemas contain no raw-secret field.
+
+```text
+GET  /api/v1/tenants/{tenant_id}/scan-jobs/{scan_job_id}/secret-findings
+GET  /api/v1/tenants/{tenant_id}/repositories/{repository_id}/secret-history
+GET  /api/v1/tenants/{tenant_id}/secret-findings/{finding_id}
+POST /api/v1/tenants/{tenant_id}/secret-findings/{finding_id}/suppress
+```
+
+The endpoints are tenant-scoped and paginated where applicable. Use the
+`SENTINEL_SCAN_GITLEAKS_*` settings to configure the timeout, output bound, and
+profiles that include repository history.
 
 ### Dependency change analysis
 
@@ -315,10 +347,10 @@ admin, or security analyst. `/health/worker` reports whether a worker heartbeat
 is present in Redis; API readiness remains separately available at
 `/health/ready`.
 
-Worker and dispatcher settings are centralized under `SENTINEL_` in
+worker and dispatcher settings are centralized under `SENTINEL_` in
 `backend/app/core/config.py`. `.env.example` lists timeout, retry, outbox poll,
-recovery lease, worker heartbeat, checkout/Syft/Grype limits, and tool
-parallelism.
+recovery lease, worker heartbeat, checkout/Syft/Grype/Gitleaks limits, and
+tool parallelism.
 Compose gives the Dramatiq worker a graceful-shutdown window before forced
 termination. The API mounts the artifact volume read-only; only the worker
 writes SBOM and Grype artifacts.

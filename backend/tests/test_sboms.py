@@ -190,6 +190,11 @@ class FakeGrypeAdapter:
         return self.content
 
 
+class FakeGitleaksAdapter:
+    def scan(self, **_kwargs) -> bytes:
+        return b"[]"
+
+
 def install_pipeline_fakes(
     monkeypatch,
     external_repository_id: str,
@@ -205,6 +210,7 @@ def install_pipeline_fakes(
     monkeypatch.setattr(scan_pipeline, "GitCheckoutAdapter", FakeCheckoutAdapter)
     monkeypatch.setattr(scan_pipeline, "SyftAdapter", FakeSyftAdapter)
     monkeypatch.setattr(scan_pipeline, "GrypeAdapter", FakeGrypeAdapter)
+    monkeypatch.setattr(scan_pipeline, "GitleaksAdapter", FakeGitleaksAdapter)
 
 
 def configure_storage(settings, tmp_path: Path) -> None:

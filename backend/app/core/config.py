@@ -35,10 +35,14 @@ class Settings(BaseSettings):
     git_executable: str = "git"
     syft_executable: str = "syft"
     grype_executable: str = "grype"
+    gitleaks_executable: str = "gitleaks"
     grype_db_cache_dir: str | None = None
     scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)
     scan_grype_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    scan_gitleaks_timeout_seconds: int = Field(default=600, ge=1, le=3600)
+    scan_max_gitleaks_output_bytes: int = Field(default=104_857_600, ge=1)
+    scan_gitleaks_history_profiles: str = "history,full"
     scan_max_repository_size_bytes: int = Field(default=1_073_741_824, ge=1)
     scan_max_sbom_size_bytes: int = Field(default=104_857_600, ge=1)
     scan_max_grype_output_bytes: int = Field(default=104_857_600, ge=1)
