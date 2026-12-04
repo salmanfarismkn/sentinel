@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import (
     ADMIN_ROLES,
     get_current_user,
+    get_tenant_membership,
     require_tenant_roles,
 )
 from app.db.models import AuditEvent, Membership, Role, Tenant, User
@@ -161,6 +162,25 @@ def get_memberships(
         )
         for membership, email in list_memberships(db, tenant_id=tenant_id)
     ]
+
+
+@router.get(
+    "/tenants/{tenant_id}/memberships/me",
+    response_model=MembershipResponse,
+)
+def get_current_membership(
+    tenant_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    membership: Annotated[Membership, Depends(get_tenant_membership)],
+) -> MembershipResponse:
+    return MembershipResponse(
+        id=membership.id,
+        tenant_id=membership.tenant_id,
+        user_id=membership.user_id,
+        email=current_user.email,
+        role=membership.role,
+        created_at=membership.created_at,
+    )
 
 
 @router.patch(
