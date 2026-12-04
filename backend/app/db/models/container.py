@@ -227,6 +227,7 @@ class ContainerFinding(Base):
     installed_version: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     fixed_version: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     package_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    package_class: Mapped[str | None] = mapped_column(String(64), nullable=True)
     target: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     severity: Mapped[str | None] = mapped_column(String(16), nullable=True)
     severity_raw: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -235,6 +236,8 @@ class ContainerFinding(Base):
     cvss_metadata: Mapped[list[dict[str, str | float | None]]] = mapped_column(
         JSON, nullable=False, default=list
     )
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     title: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     references: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)

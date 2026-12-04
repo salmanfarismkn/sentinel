@@ -77,12 +77,15 @@ class ContainerFindingResponse(APIModel):
     installed_version: str | None
     fixed_version: str | None
     package_type: str | None
+    package_class: str | None
     target: str | None
     severity: str | None
     severity_raw: str | None
     cvss_score: float | None
     cvss_vector: str | None
     cvss_metadata: list[dict[str, str | float | None]]
+    published_at: datetime | None
+    modified_at: datetime | None
     title: str | None
     description: str | None
     references: list[str]

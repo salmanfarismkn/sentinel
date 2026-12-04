@@ -18,7 +18,6 @@ from app.db.models import (
     ContainerImageStatus,
     ContainerRemediationStatus,
     ContainerScan,
-    ContainerScanState,
     Membership,
     Repository,
     RepositoryStatus,
@@ -30,6 +29,7 @@ from app.integrations.container_registry import (
     RegistryCredentialError,
     encrypt_registry_credentials,
 )
+from app.integrations.container_image_ref import parse_image_reference
 from app.repositories.audit import record_audit_event
 from app.schemas.container import (
     ContainerFindingListResponse,
@@ -84,6 +84,40 @@ def _scan_response(db: Session, scan: ContainerScan) -> ContainerScanResponse:
         started_at=scan.started_at,
         completed_at=scan.completed_at,
         findings_total=total,
+    )
+
+
+def _finding_response(finding: ContainerFinding) -> ContainerFindingResponse:
+    return ContainerFindingResponse(
+        id=finding.id,
+        container_scan_id=finding.container_scan_id,
+        fingerprint=finding.fingerprint,
+        finding_type=finding.finding_type,
+        vulnerability_id=finding.vulnerability_id,
+        source=finding.source,
+        component_name=finding.component_name,
+        component_purl=finding.component_purl,
+        installed_version=finding.installed_version,
+        fixed_version=finding.fixed_version,
+        package_type=finding.package_type,
+        package_class=finding.package_class,
+        target=finding.target,
+        severity=finding.severity,
+        severity_raw=finding.severity_raw,
+        cvss_score=finding.cvss_score,
+        cvss_vector=finding.cvss_vector,
+        cvss_metadata=finding.cvss_metadata,
+        published_at=finding.published_at,
+        modified_at=finding.modified_at,
+        title=finding.title,
+        description=finding.description,
+        references=finding.references,
+        misconfiguration_type=finding.misconfiguration_type,
+        resolution=finding.resolution,
+        remediation_status=finding.remediation_status,
+        updated_by_user_id=finding.updated_by_user_id,
+        created_at=finding.created_at,
+        updated_at=finding.updated_at,
     )
 
 
@@ -145,11 +179,10 @@ def register_container_image(
         repository_id=repository.id,
         reference=payload.reference,
         digest=payload.digest,
-        registry_host=payload.model_dump()["reference"]
-        and __import__(
-            "app.integrations.container_image_ref",
-            fromlist=["parse_image_reference"],
-        ).parse_image_reference(payload.reference, payload.digest).registry_host,
+        registry_host=parse_image_reference(
+            payload.reference,
+            payload.digest,
+        ).registry_host,
         encrypted_credentials=encrypted_credentials,
         status=ContainerImageStatus.ACTIVE,
         created_by_user_id=current_user.id,
@@ -225,7 +258,7 @@ def request_container_scan(
     image = _owned_image(db, tenant_id=tenant_id, image_id=image_id)
     if image.status != ContainerImageStatus.ACTIVE:
         raise HTTPException(status_code=409, detail="Container image is not active")
-    scan, _ = create_container_scan(db, image=image)
+    scan = create_container_scan(db, image=image)
     record_audit_event(
         db,
         tenant_id=tenant_id,
@@ -333,9 +366,7 @@ def list_container_scan_findings(
         total=total,
         limit=limit,
         offset=offset,
-        findings=[
-            ContainerFindingResponse.model_validate(finding) for finding in findings
-        ],
+        findings=[_finding_response(finding) for finding in findings],
     )
 
 
@@ -382,4 +413,4 @@ def update_container_finding_remediation(
     )
     db.commit()
     db.refresh(finding)
-    return ContainerFindingResponse.model_validate(finding)
+    return _finding_response(finding)

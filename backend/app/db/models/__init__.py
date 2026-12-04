@@ -17,6 +17,12 @@ from app.db.models.github import (
     GitHubWebhookDeliveryState,
 )
 from app.db.models.identity import Membership, Role, Tenant, User
+from app.db.models.policy import (
+    SecurityPolicy,
+    SecurityPolicyDecision,
+    SecurityPolicyException,
+    SecurityPolicyVersion,
+)
 from app.db.models.repository import (
     Repository,
     RepositoryProvider,
@@ -88,6 +94,10 @@ __all__ = [
     "RepositoryStatus",
     "RepositoryVisibility",
     "Role",
+    "SecurityPolicy",
+    "SecurityPolicyDecision",
+    "SecurityPolicyException",
+    "SecurityPolicyVersion",
     "SecretFinding",
     "SecretFindingOccurrence",
     "SecretFindingStatus",

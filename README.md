@@ -295,6 +295,54 @@ catalog synchronization daily by default. HTTP retries honor bounded
 refreshes and interval settings can be adjusted with the
 `SENTINEL_INTELLIGENCE_*` settings in `.env`.
 
+### Container image security
+
+Container images are registered against an existing tenant-owned repository.
+References may include a `sha256` digest or a tag; each Trivy scan uses an
+already registered digest when present. For tag-based registrations, Sentinel
+requires Trivy to return the registry digest in its report before the scan can
+complete, stores that digest, and pins later scans to it. This preserves the
+identity of the scanned artifact instead of treating a mutable tag as immutable.
+
+The worker invokes the pinned Trivy CLI with `--image-src remote` and scans
+vulnerabilities and misconfigurations from JSON output. It does not start
+containers and does not have access to a Docker socket. OS-package and
+application-dependency findings retain package type, PURL when Trivy provides
+one, installed/fixed versions, severity, CVSS, target, and references.
+Misconfiguration findings retain rule ID, title, description, resolution, and
+target. Finding records include a remediation status (`OPEN`,
+`ACKNOWLEDGED`, or `RESOLVED`) and auditable status changes.
+
+Private-registry username/password credentials are encrypted at rest using
+`SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY`. They are written only to a
+mode-restricted, temporary Docker credential config for the worker process and
+removed with the scan workspace. The key is required only when registering
+credentials; generate a Fernet key with the command in `.env.example`.
+Credential values are never returned by APIs or included in command arguments.
+
+Scan requests and their PostgreSQL outbox records commit atomically. The
+dispatcher delivers only scan UUIDs to Dramatiq, and worker claims are
+idempotent. Timeouts, temporary registry failures, and output-size limits are
+bounded by the configured retry count and delay. The worker enforces a 1 GiB
+default aggregate image/cache/workspace size limit and runs under the existing
+Docker CPU, memory, PID, read-only-root, no-new-privileges, and no-socket
+restrictions. Configure limits with `SENTINEL_SCAN_TRIVY_*` and
+`SENTINEL_CONTAINER_SCAN_MAX_ATTEMPTS`.
+
+```text
+POST  /api/v1/tenants/{tenant_id}/repositories/{repository_id}/container-images
+GET   /api/v1/tenants/{tenant_id}/repositories/{repository_id}/container-images
+POST  /api/v1/tenants/{tenant_id}/container-images/{image_id}/scans
+GET   /api/v1/tenants/{tenant_id}/container-images/{image_id}/scans
+GET   /api/v1/tenants/{tenant_id}/container-scans/{scan_id}/findings
+PATCH /api/v1/tenants/{tenant_id}/container-findings/{finding_id}/remediation
+```
+
+Image registration is owner/admin-only. Scan requests allow owners, admins,
+security analysts, and developers. Image, scan, and finding reads require
+tenant membership; remediation changes require owner, admin, or security
+analyst and a justification. Responses never include registry credentials.
+
 #### Contextual vulnerability risk
 
 Every normalized finding receives a persisted, deterministic risk assessment.
@@ -376,6 +424,81 @@ docker compose down --volumes
 
 The credentials in `.env.example` are local-only examples. Do not use them in a
 shared or production deployment. Keep `.env` out of version control.
+
+### Deterministic security policies
+
+Tenant owners and admins create and version policies. Policy definitions are
+validated JSON with a bounded set of fields and operators; Sentinel never
+evaluates Python, expressions, templates, or other user-supplied code. Each
+rule has a `PASS`, `WARN`, or `BLOCK` action. When its evidence is unavailable,
+the rule's `on_missing` action applies (`WARN` by default), and the missing
+evidence is recorded. Conflicting matched actions resolve deterministically in
+the order `BLOCK` > `WARN` > `PASS`; every rule is evaluated.
+
+Supported fields are normalized vulnerability `severity`, `kev_listed`,
+contextual `risk_score`, `finding_type`, `secret_detected`,
+`container_misconfiguration`, `dependency_anomaly`, and
+`provenance_verified`. Supported operators are `equals`, `not_equals`,
+`greater_than`, `greater_than_or_equal`, `less_than`, `less_than_or_equal`,
+`in`, and `not_in`; validation rejects operators and value types that do not
+fit the selected field. Vulnerability, secret, and dependency evidence is read
+from the selected completed repository scan. Container evidence can be added
+with a completed container scan from that same tenant and repository. No
+provenance verifier is available yet, so provenance rules record missing
+evidence; use `on_missing: "BLOCK"` to require positive verification without
+treating absent evidence as verified.
+
+Example:
+
+```json
+{
+  "name": "production-policy",
+  "rules": [
+    {
+      "id": "block-critical",
+      "condition": {"field": "severity", "operator": "equals", "value": "CRITICAL"},
+      "action": "BLOCK",
+      "on_missing": "WARN"
+    },
+    {
+      "id": "block-kev",
+      "condition": {"field": "kev_listed", "operator": "equals", "value": true},
+      "action": "BLOCK",
+      "on_missing": "WARN"
+    }
+  ]
+}
+```
+
+Policy edits create immutable numbered versions. Evaluation identifies the
+repository, immutable commit SHA, scan-job ID, exact policy version, outcome,
+triggered rules, relevant finding IDs, rejected/missing evidence, optional
+container scan ID, and evaluation time. Re-evaluation appends a new decision;
+existing decision records and policy versions are not edited. Exceptions require
+a justification and timezone-aware future expiry, can be scoped to a rule,
+repository, and/or finding, and can be explicitly revoked. Expired and revoked
+exceptions remain in history but do not suppress a rule.
+
+```text
+POST   /api/v1/tenants/{tenant_id}/policies
+GET    /api/v1/tenants/{tenant_id}/policies
+GET    /api/v1/tenants/{tenant_id}/policies/{policy_id}
+PUT    /api/v1/tenants/{tenant_id}/policies/{policy_id}
+DELETE /api/v1/tenants/{tenant_id}/policies/{policy_id}
+GET    /api/v1/tenants/{tenant_id}/policies/{policy_id}/versions
+GET    /api/v1/tenants/{tenant_id}/policies/{policy_id}/versions/{version_number}
+POST   /api/v1/tenants/{tenant_id}/policies/{policy_id}/exceptions
+GET    /api/v1/tenants/{tenant_id}/policies/{policy_id}/exceptions
+POST   /api/v1/tenants/{tenant_id}/policy-exceptions/{exception_id}/revoke
+POST   /api/v1/tenants/{tenant_id}/scan-jobs/{scan_id}/policy-decisions
+GET    /api/v1/tenants/{tenant_id}/repositories/{repository_id}/policy-decisions
+```
+
+Policy management and exception changes require owner/admin membership;
+policy reads and evaluations require tenant membership. Evaluation accepts only
+completed, tenant-owned scan jobs, and optional container evidence must belong
+to the same tenant and repository. Each policy change, exception operation,
+evaluation, and decision is audited.
 
 ## Run backend checks outside Docker
 

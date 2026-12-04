@@ -1,8 +1,8 @@
 import hashlib
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -25,12 +25,15 @@ class NormalizedContainerFinding:
     installed_version: str | None
     fixed_version: str | None
     package_type: str | None
+    package_class: str | None
     target: str | None
     severity: str | None
     severity_raw: str | None
     cvss_score: float | None
     cvss_vector: str | None
     cvss_metadata: list[dict[str, str | float | None]]
+    published_at: datetime | None
+    modified_at: datetime | None
     title: str | None
     description: str | None
     references: list[str]
@@ -103,12 +106,27 @@ def _severity(value: object) -> tuple[str | None, str | None]:
     return normalized, raw
 
 
+def _timestamp(value: object) -> datetime | None:
+    text = _text(value, maximum=64)
+    if text is None:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise InvalidTrivyOutput from error
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        raise InvalidTrivyOutput
+    return timestamp.astimezone(timezone.utc)
+
+
 def _cvss(value: object) -> tuple[
     float | None,
     str | None,
     list[dict[str, str | float | None]],
 ]:
-    entries = _mapping(value)
+    if value is None:
+        return None, None, []
+    entries = _mapping(value, required=True)
     metadata: list[dict[str, str | float | None]] = []
     for source, raw_entry in entries.items():
         entry = _mapping(raw_entry, required=True)
@@ -181,11 +199,59 @@ def _fingerprint(fields: list[str | None]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _merge_duplicate(
+    existing: NormalizedContainerFinding,
+    incoming: NormalizedContainerFinding,
+) -> NormalizedContainerFinding:
+    merged_values: dict[str, object] = {}
+    for field in (
+        "source",
+        "component_name",
+        "component_purl",
+        "installed_version",
+        "fixed_version",
+        "package_type",
+        "package_class",
+        "target",
+        "severity",
+        "severity_raw",
+        "cvss_score",
+        "cvss_vector",
+        "published_at",
+        "modified_at",
+        "title",
+        "description",
+        "misconfiguration_type",
+        "resolution",
+    ):
+        candidates = {
+            value
+            for value in (getattr(existing, field), getattr(incoming, field))
+            if value is not None
+        }
+        merged_values[field] = next(iter(candidates)) if len(candidates) == 1 else None
+
+    metadata = {
+        json.dumps(item, sort_keys=True, separators=(",", ":")): item
+        for item in [*existing.cvss_metadata, *incoming.cvss_metadata]
+    }
+    return replace(
+        existing,
+        **merged_values,
+        cvss_metadata=[
+            metadata[key]
+            for key in sorted(metadata)
+        ],
+        references=sorted(set(existing.references) | set(incoming.references)),
+    )
+
+
 def _normalize_vulnerability(
     value: object,
     *,
     target: str | None,
     package_type: str | None,
+    package_class: str | None,
 ) -> NormalizedContainerFinding:
     vulnerability = _mapping(value, required=True)
     identifier = _identifier(vulnerability.get("VulnerabilityID"))
@@ -220,12 +286,15 @@ def _normalize_vulnerability(
         installed_version=installed_version,
         fixed_version=fixed_version,
         package_type=package_type,
+        package_class=package_class,
         target=target,
         severity=severity,
         severity_raw=severity_raw,
         cvss_score=cvss_score,
         cvss_vector=cvss_vector,
         cvss_metadata=cvss_metadata,
+        published_at=_timestamp(vulnerability.get("PublishedDate")),
+        modified_at=_timestamp(vulnerability.get("LastModifiedDate")),
         title=title,
         description=description,
         references=_references(vulnerability.get("References")),
@@ -239,6 +308,7 @@ def _normalize_misconfiguration(
     *,
     target: str | None,
     package_type: str | None,
+    package_class: str | None,
 ) -> NormalizedContainerFinding:
     misconfiguration = _mapping(value, required=True)
     identifier = _identifier(misconfiguration.get("ID"))
@@ -261,12 +331,15 @@ def _normalize_misconfiguration(
         installed_version=None,
         fixed_version=None,
         package_type=package_type,
+        package_class=package_class,
         target=target,
         severity=severity,
         severity_raw=severity_raw,
         cvss_score=None,
         cvss_vector=None,
         cvss_metadata=[],
+        published_at=None,
+        modified_at=None,
         title=title,
         description=description or message,
         references=_references(misconfiguration.get("References")),
@@ -285,7 +358,8 @@ def normalize_trivy_output(content: bytes) -> NormalizedTrivyReport:
         report.get("SchemaVersion"), int
     ):
         raise InvalidTrivyOutput
-    metadata = _mapping(report.get("Metadata"))
+    raw_metadata = report.get("Metadata")
+    metadata = _mapping(raw_metadata, required=raw_metadata is not None)
     image_digests = metadata.get("RepoDigests", [])
     if image_digests is None:
         image_digests = []
@@ -310,7 +384,10 @@ def normalize_trivy_output(content: bytes) -> NormalizedTrivyReport:
         result = _mapping(raw_result, required=True)
         target = _text(result.get("Target"), maximum=2048)
         package_type = _text(result.get("Type"), maximum=64)
-        raw_vulnerabilities = result.get("Vulnerabilities") or []
+        package_class = _text(result.get("Class"), maximum=64)
+        raw_vulnerabilities = result.get("Vulnerabilities")
+        if raw_vulnerabilities is None:
+            raw_vulnerabilities = []
         if not isinstance(raw_vulnerabilities, list):
             raise InvalidTrivyOutput
         for raw_finding in raw_vulnerabilities:
@@ -318,9 +395,15 @@ def normalize_trivy_output(content: bytes) -> NormalizedTrivyReport:
                 raw_finding,
                 target=target,
                 package_type=package_type,
+                package_class=package_class,
             )
-            findings[finding.fingerprint] = finding
-        raw_misconfigurations = result.get("Misconfigurations") or []
+            existing = findings.get(finding.fingerprint)
+            findings[finding.fingerprint] = (
+                _merge_duplicate(existing, finding) if existing else finding
+            )
+        raw_misconfigurations = result.get("Misconfigurations")
+        if raw_misconfigurations is None:
+            raw_misconfigurations = []
         if not isinstance(raw_misconfigurations, list):
             raise InvalidTrivyOutput
         for raw_finding in raw_misconfigurations:
@@ -328,8 +411,12 @@ def normalize_trivy_output(content: bytes) -> NormalizedTrivyReport:
                 raw_finding,
                 target=target,
                 package_type=package_type,
+                package_class=package_class,
             )
-            findings[finding.fingerprint] = finding
+            existing = findings.get(finding.fingerprint)
+            findings[finding.fingerprint] = (
+                _merge_duplicate(existing, finding) if existing else finding
+            )
 
     return NormalizedTrivyReport(
         tool_version=_text(report.get("TrivyVersion"), maximum=64),

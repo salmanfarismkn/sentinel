@@ -6,7 +6,7 @@ from typing import Callable
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -22,17 +22,16 @@ from app.db.models import (
     Repository,
     RepositoryStatus,
 )
-from app.integrations.container_image_ref import parse_image_reference
-from app.integrations.container_registry import (
-    RegistryCredentialError,
-    decrypt_registry_credentials,
+from app.integrations.container_image_ref import (
+    InvalidImageReference,
+    parse_image_reference,
 )
+from app.integrations.container_registry import decrypt_registry_credentials
 from app.scanners.adapters.trivy import TrivyAdapter
 from app.services.scan_jobs import retry_delay, utc_now
 from app.services.scan_workspaces import cleanup_scan_workspace, create_scan_workspace
 from app.services.trivy_normalization import (
-    InvalidTrivyOutput,
-    NormalizedTrivyFinding,
+    NormalizedContainerFinding,
     normalize_trivy_output,
 )
 
@@ -64,7 +63,7 @@ def create_container_scan(
     db: Session,
     *,
     image: ContainerImage,
-) -> tuple[ContainerScan, bool]:
+) -> ContainerScan:
     if image.status != ContainerImageStatus.ACTIVE:
         raise ContainerScanError("Container image is not active")
     settings = get_settings()
@@ -77,14 +76,16 @@ def create_container_scan(
         attempt_count=0,
         max_attempts=settings.container_scan_max_attempts,
     )
-    try:
-        with db.begin_nested():
-            db.add(scan)
-            db.flush()
-            db.add(ContainerScanOutbox(scan_id=scan.id, available_at=utc_now()))
-    except IntegrityError:
-        raise
-    return scan, True
+    db.add(scan)
+    db.flush()
+    db.add(ContainerScanOutbox(scan_id=scan.id, available_at=utc_now()))
+    return scan
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def dispatch_due_container_outbox(
@@ -222,6 +223,11 @@ def _claim_scan(
         if scan.state not in (ContainerScanState.QUEUED, ContainerScanState.RETRYING):
             return None
         if (
+            scan.next_attempt_at is not None
+            and _as_utc(scan.next_attempt_at) > now
+        ):
+            return None
+        if (
             scan.tenant_id != image.tenant_id
             or scan.tenant_id != repository.tenant_id
             or scan.repository_id != image.repository_id
@@ -234,7 +240,14 @@ def _claim_scan(
             scan.completed_at = now
             db.commit()
             return None
-        parsed = parse_image_reference(image.reference, image.digest)
+        try:
+            parsed = parse_image_reference(image.reference, image.digest)
+        except (InvalidImageReference, ValueError):
+            scan.state = ContainerScanState.FAILED
+            scan.last_error_code = "container_image_reference_invalid"
+            scan.completed_at = now
+            db.commit()
+            return None
         scan.attempt_count += 1
         scan.state = ContainerScanState.RUNNING
         scan.started_at = scan.started_at or now
@@ -261,7 +274,7 @@ def _claim_scan(
 def _persist_scan_result(
     claim: ContainerScanClaim,
     *,
-    findings: list[NormalizedTrivyFinding],
+    findings: list[NormalizedContainerFinding],
     report_sha256: str,
     report_size_bytes: int,
     tool_version: str | None,
@@ -316,12 +329,15 @@ def _persist_scan_result(
                         installed_version=item.installed_version,
                         fixed_version=item.fixed_version,
                         package_type=item.package_type,
+                        package_class=item.package_class,
                         target=item.target,
                         severity=item.severity,
                         severity_raw=item.severity_raw,
                         cvss_score=item.cvss_score,
                         cvss_vector=item.cvss_vector,
                         cvss_metadata=item.cvss_metadata,
+                        published_at=item.published_at,
+                        modified_at=item.modified_at,
                         title=item.title,
                         description=item.description,
                         references=item.references,
@@ -378,7 +394,7 @@ def process_container_scan(
 ) -> None:
     try:
         claim = _claim_scan(scan_id, session_factory=session_factory)
-    except (SQLAlchemyError, RegistryCredentialError, ValueError):
+    except SQLAlchemyError:
         logger.error("container_scan_claim_failed", scan_id=str(scan_id))
         return
     if claim is None:
@@ -401,6 +417,9 @@ def process_container_scan(
         if len(raw_output) > get_settings().scan_trivy_max_output_bytes:
             raise ContainerScanError("Trivy report exceeded the output limit")
         normalized = normalize_trivy_output(raw_output)
+        scanned_digest = normalized.scanned_digest or claim.requested_digest
+        if scanned_digest is None:
+            raise ContainerScanError("Trivy did not report an immutable image digest")
         if not cleanup_scan_workspace(claim.scan_id, claim.attempt_count):
             raise ContainerScanError("Container scan workspace cleanup failed")
         workspace = None
@@ -410,7 +429,7 @@ def process_container_scan(
             report_sha256=hashlib.sha256(raw_output).hexdigest(),
             report_size_bytes=len(raw_output),
             tool_version=normalized.tool_version,
-            scanned_digest=normalized.scanned_digest,
+            scanned_digest=scanned_digest,
             session_factory=session_factory,
         )
         return

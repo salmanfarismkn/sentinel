@@ -16,6 +16,7 @@ from app.scanners.process import (
     ProcessSizeLimitError,
     ProcessTimeoutError,
     ProcessUnavailableError,
+    _directory_size,
     run_process,
 )
 
@@ -36,6 +37,10 @@ class TrivyUnavailable(TrivyExecutionError):
 
 class TrivyOutputTooLarge(TrivyExecutionError):
     error_code = "trivy_output_too_large"
+
+
+class TrivyImageTooLarge(TrivyExecutionError):
+    error_code = "trivy_image_too_large"
 
 
 class TrivyInvalidImage(TrivyExecutionError):
@@ -85,6 +90,7 @@ class TrivyAdapter:
         cache_path = workspace_root / "trivy-cache"
         if report_path.exists() or report_path.is_symlink() or cache_path.is_symlink():
             raise TrivyInvalidImage
+        config_directory: Path | None = None
         config_path: Path | None = None
         environment = {
             "PATH": os.environ.get("PATH", ""),
@@ -102,25 +108,26 @@ class TrivyAdapter:
                 config_directory = Path(
                     tempfile.mkdtemp(prefix="registry-auth-", dir=workspace_root)
                 )
-                if os.name != "nt":
-                    os.chmod(config_directory, 0o700)
+                os.chmod(config_directory, 0o700)
                 encoded = base64.b64encode(
                     f"{username}:{password}".encode("utf-8")
                 ).decode("ascii")
+                registry_key = parsed_reference.registry_host
+                if registry_key == "index.docker.io":
+                    registry_key = "https://index.docker.io/v1/"
                 config_path = config_directory / "config.json"
                 config_path.write_text(
                     json.dumps(
                         {
                             "auths": {
-                                parsed_reference.registry_host: {"auth": encoded}
+                                registry_key: {"auth": encoded}
                             }
                         },
                         separators=(",", ":"),
                     ),
                     encoding="utf-8",
                 )
-                if os.name != "nt":
-                    os.chmod(config_path, 0o600)
+                os.chmod(config_path, 0o600)
                 environment["DOCKER_CONFIG"] = str(config_directory)
 
             arguments = [
@@ -153,11 +160,13 @@ class TrivyAdapter:
                 raise TrivyExecutionError
             if report_path.stat().st_size > self._max_output_bytes:
                 raise TrivyOutputTooLarge
+            if _directory_size(workspace_root) > self._max_image_size_bytes:
+                raise TrivyImageTooLarge
             return report_path.read_bytes()
         except ProcessTimeoutError as error:
             raise TrivyTimeout from error
         except ProcessSizeLimitError as error:
-            raise TrivyOutputTooLarge from error
+            raise TrivyImageTooLarge from error
         except ProcessUnavailableError as error:
             raise TrivyUnavailable from error
         except ProcessExecutionError as error:
@@ -173,10 +182,12 @@ class TrivyAdapter:
                 elif cache_path.exists():
                     shutil.rmtree(cache_path)
                 if config_path is not None:
-                    config_directory = config_path.parent
                     if config_path.is_symlink() or config_path.exists():
                         config_path.unlink()
-                    if config_directory.exists():
-                        config_directory.rmdir()
+                if config_directory is not None:
+                    if config_directory.is_symlink():
+                        config_directory.unlink()
+                    elif config_directory.exists():
+                        shutil.rmtree(config_directory)
             except OSError as error:
                 raise TrivyExecutionError from error
