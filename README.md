@@ -57,6 +57,7 @@ POST /api/v1/tenants
 GET  /api/v1/tenants
 POST /api/v1/tenants/{tenant_id}/memberships
 GET  /api/v1/tenants/{tenant_id}/memberships
+GET  /api/v1/tenants/{tenant_id}/memberships/me
 PATCH /api/v1/tenants/{tenant_id}/memberships/{membership_id}
 DELETE /api/v1/tenants/{tenant_id}/memberships/{membership_id}
 POST /api/v1/tenants/{tenant_id}/repositories
@@ -658,12 +659,14 @@ Node.js 22 or newer and npm are required:
 Push-Location frontend
 npm ci
 npm run dev
+npm run lint
 npm run build
 Pop-Location
 ```
 
-The Vite development server proxies `/health` to `http://localhost:8000` by
-default. Set `VITE_API_PROXY_TARGET` to override the target.
+The Vite development server proxies `/api` and `/health` to
+`http://localhost:8000` by default. Set `VITE_API_PROXY_TARGET` to override
+the target.
 
 ## Configuration
 

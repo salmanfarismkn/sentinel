@@ -37,6 +37,20 @@ def test_current_membership_exposes_only_authenticated_tenant_role(
     assert owner_role.json()["role"] == "OWNER"
     assert owner_role.json()["email"] == "frontend-owner@example.com"
 
+    viewer_headers = _register_and_login(client, "frontend-viewer@example.com")
+    add_viewer = client.post(
+        f"/api/v1/tenants/{tenant_id}/memberships",
+        headers=owner_headers,
+        json={"email": "frontend-viewer@example.com", "role": "VIEWER"},
+    )
+    assert add_viewer.status_code == 201, add_viewer.text
+    viewer_role = client.get(
+        f"/api/v1/tenants/{tenant_id}/memberships/me",
+        headers=viewer_headers,
+    )
+    assert viewer_role.status_code == 200, viewer_role.text
+    assert viewer_role.json()["role"] == "VIEWER"
+
     nonmember_headers = _register_and_login(client, "outsider@example.com")
     denied = client.get(
         f"/api/v1/tenants/{tenant_id}/memberships/me",

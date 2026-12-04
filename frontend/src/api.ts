@@ -108,18 +108,18 @@ export interface SbomDependency {
   target_ref: string;
 }
 
-export interface Page<T> {
+export interface Page {
   total: number;
   limit: number;
   offset: number;
 }
 
-export interface SbomComponentPage extends Page<SbomComponent> {
+export interface SbomComponentPage extends Page {
   sbom: SbomMetadata;
   components: SbomComponent[];
 }
 
-export interface SbomDependencyPage extends Page<SbomDependency> {
+export interface SbomDependencyPage extends Page {
   sbom: SbomMetadata;
   dependencies: SbomDependency[];
 }
@@ -175,7 +175,7 @@ export interface VulnerabilityFinding {
   risk: VulnerabilityRisk | null;
 }
 
-export interface VulnerabilityPage extends Page<VulnerabilityFinding> {
+export interface VulnerabilityPage extends Page {
   scan: {
     id: string;
     scan_job_id: string;
@@ -223,7 +223,7 @@ export interface SecretFinding {
   occurrences: SecretOccurrence[];
 }
 
-export interface SecretPage extends Page<SecretFinding> {
+export interface SecretPage extends Page {
   findings: SecretFinding[];
 }
 
@@ -290,7 +290,7 @@ export interface ContainerFinding {
   updated_at: string;
 }
 
-export interface ContainerFindingPage extends Page<ContainerFinding> {
+export interface ContainerFindingPage extends Page {
   scan: ContainerScan;
   findings: ContainerFinding[];
 }
@@ -405,7 +405,7 @@ export interface PolicyDecision {
   evaluated_at: string;
 }
 
-export interface PolicyDecisionPage extends Page<PolicyDecision> {
+export interface PolicyDecisionPage extends Page {
   decisions: PolicyDecision[];
 }
 
@@ -557,6 +557,17 @@ export const api = {
         finding_status: findingStatus,
       })}`,
       token,
+    ),
+  suppressSecret: (
+    token: string,
+    tenantId: string,
+    findingId: string,
+    justification: string,
+  ) =>
+    request<SecretFinding>(
+      `/tenants/${tenantId}/secret-findings/${findingId}/suppress`,
+      token,
+      json("POST", { justification }),
     ),
   dependencyHistory: (
     token: string,

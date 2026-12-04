@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 export function useLoad<T>(
@@ -14,13 +14,15 @@ export function useLoad<T>(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const loadRef = useRef(load);
+  loadRef.current = load;
 
   useEffect(() => {
     let active = true;
     setData(undefined);
     setLoading(true);
     setError(null);
-    load()
+    loadRef.current()
       .then((result) => {
         if (active) setData(result);
       })

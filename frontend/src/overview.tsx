@@ -23,38 +23,62 @@ interface OverviewData {
   reportedVulnerabilityTotal: number;
   severityCounts: Record<string, number>;
   secretTotal: number | null;
+  secretStatus: "available" | "restricted" | "unavailable" | "no-scan-data";
   decisions: PolicyDecision[];
   activity: AuditEvent[];
   scansCovered: number;
+  vulnerabilityScansLoaded: number;
+  vulnerabilityDataComplete: boolean;
+  decisionDataComplete: boolean;
+  activityAvailable: boolean;
+  problems: string[];
 }
 
 const severityOrder = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "NEGLIGIBLE", "UNKNOWN"];
 const canReadSecrets = (role: Role) =>
   role === "OWNER" || role === "ADMIN" || role === "SECURITY_ANALYST";
 
+async function settleRequests<T>(
+  requests: Promise<T>[],
+  label: string,
+  problems: string[],
+): Promise<Array<T | null>> {
+  const results = await Promise.allSettled(requests);
+  const failures = results.filter((result) => result.status === "rejected").length;
+  if (failures) problems.push(`${label} unavailable for ${failures} request(s).`);
+  return results.map((result) => result.status === "fulfilled" ? result.value : null);
+}
+
 async function loadOverview(
   token: string,
   tenantId: string,
   role: Role,
 ): Promise<OverviewData> {
-  const [repositories, jobs, activity] = await Promise.all([
+  const [repositories, jobs] = await Promise.all([
     api.repositories(token, tenantId),
     api.scanJobs(token, tenantId),
-    role === "OWNER" || role === "ADMIN" || role === "SECURITY_ANALYST"
-      ? api.auditEvents(token, tenantId, 8, 0).catch(() => [])
-      : Promise.resolve([] as AuditEvent[]),
   ]);
+  const problems: string[] = [];
+  const canReadAudit = role === "OWNER" || role === "ADMIN" || role === "SECURITY_ANALYST";
+  const [activityResult] = canReadAudit
+    ? await settleRequests([api.auditEvents(token, tenantId, 8, 0)], "Audit activity", problems)
+    : [[] as AuditEvent[]];
+  const activityAvailable = !canReadAudit || activityResult !== null;
+  const activity = activityResult ?? [];
+
   const latestByRepository = new Map<string, ScanJob>();
   for (const job of jobs) {
-    if (job.state === "COMPLETED" && !latestByRepository.has(job.repository_id)) {
+    if (job.state === "completed" && !latestByRepository.has(job.repository_id)) {
       latestByRepository.set(job.repository_id, job);
     }
   }
   const selectedJobs = [...latestByRepository.values()].slice(0, 6);
-  const vulnerabilityPages = await Promise.all(
+  const vulnerabilityPages = await settleRequests(
     selectedJobs.map((job) =>
-      api.vulnerabilities(token, tenantId, job.id, 100, 0).catch(() => null),
+      api.vulnerabilities(token, tenantId, job.id, 100, 0),
     ),
+    "Vulnerability results",
+    problems,
   );
   const findings = vulnerabilityPages.flatMap((page) => page?.findings ?? []);
   const reportedVulnerabilityTotal = vulnerabilityPages.reduce(
@@ -67,20 +91,35 @@ async function loadOverview(
     severityCounts[severity] = (severityCounts[severity] ?? 0) + 1;
   }
 
-  const [secretPages, decisionPages] = await Promise.all([
-    canReadSecrets(role)
-      ? Promise.all(
-          [...new Set(selectedJobs.map((job) => job.repository_id))].map((repositoryId) =>
-            api.secretHistory(token, tenantId, repositoryId, 100, 0).catch(() => null),
-          ),
-        )
-      : Promise.resolve([]),
-    Promise.all(
-      [...new Set(selectedJobs.map((job) => job.repository_id))].map((repositoryId) =>
-        api.policyDecisions(token, tenantId, repositoryId, 100, 0).catch(() => null),
-      ),
+  const recentRepositoryIds = [...new Set(selectedJobs.map((job) => job.repository_id))];
+  const secretPages = canReadSecrets
+    ? await settleRequests(
+        recentRepositoryIds.map((repositoryId) =>
+          api.secretHistory(token, tenantId, repositoryId, 100, 0),
+        ),
+        "Secret findings",
+        problems,
+      )
+    : [];
+  const decisionPages = await settleRequests(
+    recentRepositoryIds.map((repositoryId) =>
+      api.policyDecisions(token, tenantId, repositoryId, 100, 0),
     ),
-  ]);
+    "Policy decisions",
+    problems,
+  );
+  const secretStatus: OverviewData["secretStatus"] = !canReadSecrets
+    ? "restricted"
+    : !selectedJobs.length
+      ? "no-scan-data"
+      : secretPages.some((page) => page === null)
+        ? "unavailable"
+        : "available";
+  const vulnerabilityScansLoaded = vulnerabilityPages.filter((page) => page !== null).length;
+  const vulnerabilityDataComplete =
+    selectedJobs.length > 0 && vulnerabilityScansLoaded === selectedJobs.length;
+  const decisionDataComplete =
+    selectedJobs.length > 0 && decisionPages.every((page) => page !== null);
 
   return {
     repositories,
@@ -88,12 +127,18 @@ async function loadOverview(
     findings,
     reportedVulnerabilityTotal,
     severityCounts,
-    secretTotal: canReadSecrets(role)
+    secretTotal: secretStatus === "available"
       ? secretPages.reduce((sum, page) => sum + (page?.total ?? 0), 0)
       : null,
+    secretStatus,
     decisions: decisionPages.flatMap((page) => page?.decisions ?? []),
     activity,
     scansCovered: selectedJobs.length,
+    vulnerabilityScansLoaded,
+    vulnerabilityDataComplete,
+    decisionDataComplete,
+    activityAvailable,
+    problems,
   };
 }
 
@@ -122,6 +167,13 @@ export function OverviewPage({
   const highCritical = (data?.findings ?? []).filter((finding) =>
     ["CRITICAL", "HIGH"].includes((finding.severity ?? "").toUpperCase()),
   ).length;
+  const hasAuditAccess =
+    role === "OWNER" || role === "ADMIN" || role === "SECURITY_ANALYST";
+  const vulnerabilityMetric = !data?.scansCovered
+    ? "—"
+    : data.vulnerabilityDataComplete
+      ? highCritical
+      : "Partial";
   const blockedDecisions = (data?.decisions ?? []).filter(
     (decision) => decision.decision === "BLOCK",
   ).length;
@@ -138,6 +190,11 @@ export function OverviewPage({
       {resource.error ? <ErrorNotice message={resource.error} onRetry={resource.reload} /> : null}
       {data ? (
         <>
+          {data.problems.length ? (
+            <div className="partial-warning" role="status">
+              Some dashboard data could not be loaded: {data.problems.join(" ")}
+            </div>
+          ) : null}
           <div className="stat-grid">
             <StatCard
               label="Repositories"
@@ -148,22 +205,30 @@ export function OverviewPage({
             />
             <StatCard
               label="Scans in progress"
-              value={data.jobs.filter((job) => ["QUEUED", "RUNNING", "RETRYING"].includes(job.state)).length}
+              value={data.jobs.filter((job) => ["queued", "running", "retrying"].includes(job.state)).length}
               detail={`Latest ${data.jobs.length} jobs returned`}
               icon="clock"
               tone="violet"
             />
             <StatCard
               label="Critical & high"
-              value={highCritical}
-              detail={`Loaded findings from ${data.scansCovered} latest completed scans`}
+              value={vulnerabilityMetric}
+              detail={!data.scansCovered
+                ? "No recent completed scan data"
+                : `Loaded ${data.vulnerabilityScansLoaded} of ${data.scansCovered} latest completed scans`}
               icon="alert"
               tone="red"
             />
             <StatCard
-              label="Open secrets"
-              value={data.secretTotal === null ? "Restricted" : data.secretTotal}
-              detail={data.secretTotal === null ? "Role-restricted data" : "Across repositories with recent scans"}
+              label="Secret findings"
+              value={data.secretStatus === "available" ? data.secretTotal ?? 0 : data.secretStatus === "restricted" ? "Restricted" : "—"}
+              detail={data.secretStatus === "restricted"
+                ? "Role-restricted data"
+                : data.secretStatus === "no-scan-data"
+                  ? "No recent completed scan data"
+                  : data.secretStatus === "unavailable"
+                    ? "API results unavailable"
+                    : "All statuses in recent repositories"}
               icon="key"
               tone="amber"
             />
@@ -172,7 +237,9 @@ export function OverviewPage({
           <div className="overview-grid">
             <Panel
               title="Vulnerability distribution"
-              subtitle={`Latest completed scan per repository; ${data.findings.length} findings loaded from ${data.scansCovered} scans (${data.reportedVulnerabilityTotal} reported).`}
+              subtitle={!data.scansCovered
+                ? "No recent completed scans are available."
+                : `Latest completed scan per repository; ${data.findings.length} findings loaded from ${data.vulnerabilityScansLoaded} of ${data.scansCovered} scans (${data.reportedVulnerabilityTotal} reported in loaded results).`}
               className="distribution-panel"
             >
               {data.findings.length ? (
@@ -208,8 +275,16 @@ export function OverviewPage({
                 </div>
               ) : (
                 <EmptyState
-                  title="No vulnerability findings yet"
-                  detail="Completed scans with persisted vulnerability results will appear here."
+                  title={!data.scansCovered
+                    ? "No recent scan data"
+                    : data.vulnerabilityDataComplete
+                      ? "No vulnerability findings returned"
+                      : "Vulnerability results unavailable"}
+                  detail={!data.scansCovered
+                    ? "Completed scans with persisted vulnerability results will appear here."
+                    : data.vulnerabilityDataComplete
+                      ? "The latest completed scans returned no vulnerability findings."
+                      : "Some vulnerability requests failed; counts are not shown as complete."}
                   compact
                 />
               )}
@@ -217,16 +292,22 @@ export function OverviewPage({
 
             <Panel
               title="Policy decisions"
-              subtitle={`Latest decisions for ${new Set(data.decisions.map((decision) => decision.repository_id)).size} recently scanned repositories.`}
+              subtitle={data.scansCovered
+                ? `Latest decisions for ${new Set(data.decisions.map((decision) => decision.repository_id)).size} recently scanned repositories.`
+                : "No recent completed scans are available to scope decisions."}
               className="policy-summary-panel"
             >
               <div className="decision-summary">
-                <div><span className="decision-dot dot-block" /><strong>{blockedDecisions}</strong><small>Blocked</small></div>
-                <div><span className="decision-dot dot-warn" /><strong>{data.decisions.filter((decision) => decision.decision === "WARN").length}</strong><small>Warnings</small></div>
-                <div><span className="decision-dot dot-pass" /><strong>{data.decisions.filter((decision) => decision.decision === "PASS").length}</strong><small>Passed</small></div>
+                <div><span className="decision-dot dot-block" /><strong>{data.decisionDataComplete ? blockedDecisions : "—"}</strong><small>Blocked</small></div>
+                <div><span className="decision-dot dot-warn" /><strong>{data.decisionDataComplete ? data.decisions.filter((decision) => decision.decision === "WARN").length : "—"}</strong><small>Warnings</small></div>
+                <div><span className="decision-dot dot-pass" /><strong>{data.decisionDataComplete ? data.decisions.filter((decision) => decision.decision === "PASS").length : "—"}</strong><small>Passed</small></div>
               </div>
               {!data.decisions.length ? (
-                <EmptyState title="No policy decisions" detail="Policy evaluations appear after a scan is evaluated." compact />
+                <EmptyState
+                  title={!data.scansCovered ? "No recent scan data" : data.decisionDataComplete ? "No policy decisions" : "Decision data unavailable"}
+                  detail={!data.scansCovered ? "Policy history is scoped to repositories with recent completed scans." : "Policy evaluations appear after a scan is evaluated."}
+                  compact
+                />
               ) : (
                 <div className="mini-list">
                   {data.decisions.slice(0, 4).map((decision) => (
@@ -265,9 +346,13 @@ export function OverviewPage({
             </Panel>
             <Panel
               title="Audit trail"
-              subtitle={data.activity.length ? "Latest recorded organization events." : "Visible only to security administrators and analysts."}
+              subtitle={!hasAuditAccess
+                ? "Visible only to security administrators and analysts."
+                : data.activityAvailable
+                  ? "Latest recorded organization events."
+                  : "Audit activity could not be loaded."}
             >
-              {data.activity.length ? (
+              {data.activity.length && data.activityAvailable ? (
                 <div className="activity-list">
                   {data.activity.slice(0, 5).map((event) => (
                     <div className="activity-row" key={event.id}>
@@ -281,7 +366,11 @@ export function OverviewPage({
                   ))}
                 </div>
               ) : (
-                <EmptyState title="No recent audit events" detail="Organization events will appear here as activity is recorded." compact />
+                <EmptyState
+                  title={!data.activityAvailable ? "Audit data unavailable" : "No recent audit events"}
+                  detail={!data.activityAvailable ? "Audit activity could not be loaded from the tenant API." : "Organization events will appear here as activity is recorded."}
+                  compact
+                />
               )}
             </Panel>
           </div>
