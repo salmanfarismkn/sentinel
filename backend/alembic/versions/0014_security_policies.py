@@ -31,6 +31,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("tenant_id", "name", name="uq_security_policies_tenant_name"),
+        sa.CheckConstraint("latest_version >= 1", name="ck_security_policies_latest_version"),
     )
     op.create_index(
         "ix_security_policies_tenant_active", "security_policies", ["tenant_id", "active"]
@@ -49,6 +50,7 @@ def upgrade() -> None:
         sa.UniqueConstraint(
             "policy_id", "version", name="uq_security_policy_versions_policy_version"
         ),
+        sa.CheckConstraint("version >= 1", name="ck_security_policy_versions_version"),
     )
     op.create_table(
         "security_policy_exceptions",
@@ -68,6 +70,10 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["repository_id"], ["repositories.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
+        sa.CheckConstraint(
+            "length(trim(justification)) >= 8",
+            name="ck_security_policy_exceptions_justification",
+        ),
     )
     op.create_index(
         "ix_security_policy_exceptions_policy_expiry",
@@ -99,6 +105,11 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
+        sa.CheckConstraint("policy_version >= 1", name="ck_security_policy_decisions_version"),
+        sa.CheckConstraint(
+            "decision IN ('PASS', 'WARN', 'BLOCK')",
+            name="ck_security_policy_decisions_decision",
+        ),
     )
     op.create_index(
         "ix_security_policy_decisions_tenant_repo_time",

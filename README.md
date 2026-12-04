@@ -500,6 +500,108 @@ completed, tenant-owned scan jobs, and optional container evidence must belong
 to the same tenant and repository. Each policy change, exception operation,
 evaluation, and decision is audited.
 
+### GitHub Actions security gate
+
+Sentinel CI credentials are bound to one tenant repository and contain explicit
+`scan:submit`, `scan:read`, and `decision:evaluate` scopes. Owners and admins
+can create, list, rotate, and revoke them. The generated `snt_ci_...` token is
+returned only when created or rotated; Sentinel stores only its SHA-256 hash.
+Rotation replaces the old secret immediately. Set an expiry where possible and
+rotate/revoke credentials when a workflow or repository no longer needs them.
+
+```text
+POST   /api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials
+GET    /api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials
+POST   /api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials/{credential_id}/rotate
+DELETE /api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials/{credential_id}
+POST   /api/v1/ci/repositories/{repository_id}/scan-submissions?commit_sha={sha}&branch={branch}
+GET    /api/v1/ci/scan-submissions/{scan_id}
+POST   /api/v1/ci/scan-submissions/{scan_id}/decision
+```
+
+Credential creation accepts a name, optional future timezone-aware expiry, and
+one or more of the three supported scopes. For example:
+
+```json
+{
+  "name": "github-actions",
+  "scopes": ["scan:submit", "scan:read", "decision:evaluate"],
+  "expires_at": "2027-01-01T00:00:00Z"
+}
+```
+
+The CI endpoints accept the repository-bound bearer credential, not a
+tenant ID. The submission body is the CycloneDX JSON SBOM, capped by
+`SENTINEL_SCAN_MAX_SBOM_SIZE_BYTES` (100 MiB by default); commit SHA, branch,
+and optional scan profile are query parameters. The exact repository, commit,
+and profile are deduplicated. A duplicate upload with identical SBOM content
+returns the existing scan ID, while a different SBOM for that tuple returns
+`409 Conflict`. Sentinel validates and persists the SBOM before acknowledging
+it, then places the existing durable scan job/outbox into the normal worker
+pipeline. The CI worker analyzes the submitted SBOM without checking out or
+executing the repository.
+
+Create `SENTINEL_URL`, `SENTINEL_REPOSITORY_ID`, and `SENTINEL_POLICY_ID` as
+GitHub Actions repository variables, and add the one-time token as the
+`SENTINEL_TOKEN` repository secret. `SENTINEL_TOKEN` is the only credential
+needed by the workflow. The sample workflow grants only `contents: read`,
+checks out without persisting Git credentials, and pins its Actions to commit
+SHAs. For a reusable workflow call, pass the URL/repository/policy inputs and
+the `SENTINEL_TOKEN` secret. Copy the sample workflow and its client into an
+external repository:
+
+```powershell
+$sentinelExamples = "<path-to-sentinel-checkout>\examples\github-actions"
+$targetRepository = "<path-to-external-repository>"
+New-Item -ItemType Directory -Force "$targetRepository\.github\workflows", "$targetRepository\.github\scripts"
+Copy-Item "$sentinelExamples\sentinel.yml" "$targetRepository\.github\workflows\sentinel.yml"
+Copy-Item "$sentinelExamples\sentinel_gate.py" "$targetRepository\.github\scripts\sentinel_gate.py"
+```
+
+The caller needs only `contents: read` and must pass `SENTINEL_TOKEN` as a
+secret. Do not expose this repository secret to untrusted fork pull requests;
+the sample workflow fails closed when the credential is unavailable. The
+Sentinel credential must have the three scopes above and must belong to the
+registered repository associated with this workflow.
+
+The client polls with bounded exponential backoff and a 20-minute default
+deadline (`SENTINEL_POLICY_TIMEOUT_SECONDS`, maximum 60 minutes). Exit codes
+are stable for CI:
+
+| Result | Exit code | Meaning |
+| --- | ---: | --- |
+| `PASS` | 0 | Policy passed |
+| `WARN` | 0 | Policy passed with warnings |
+| `BLOCK` | 10 | Policy violation |
+| `ERROR` | 20 | Scan, service, timeout, or decision verification failure |
+
+A failed or cancelled analysis returns `ERROR`; it is never reported as a
+policy `BLOCK`. HTTP/service failures, missing configuration, malformed
+responses, and timeouts also fail closed with exit code 20. The client prints
+the machine-readable decision JSON on success and a sanitized error code on
+failure; it does not print bearer credentials or raw service error bodies.
+
+For a local gate test, start the Compose environment, register the repository,
+create a tenant policy and repository CI credential using the APIs above, and
+generate a CycloneDX SBOM with Syft. Set the variables and token in the current
+PowerShell session, then invoke the same client:
+
+```powershell
+syft scan dir:. --output cyclonedx-json="$PWD\sentinel-sbom.cdx.json"
+$env:SENTINEL_URL = "http://localhost:8000"
+$env:SENTINEL_REPOSITORY_ID = "<registered-repository-uuid>"
+$env:SENTINEL_POLICY_ID = "<policy-uuid>"
+$env:SENTINEL_TOKEN = "<one-time-ci-token>"
+$env:SENTINEL_SBOM_PATH = "$PWD\sentinel-sbom.cdx.json"
+$env:SENTINEL_COMMIT_SHA = (git rev-parse HEAD)
+$env:SENTINEL_BRANCH = (git branch --show-current)
+python examples\github-actions\sentinel_gate.py
+```
+
+The local example uses the same bounded submission, polling, and decision APIs
+as the GitHub workflow. Delete the local environment variables when finished;
+never place the token in source control or command history.
+
 ## Run backend checks outside Docker
 
 Python 3.12 is used by the backend image. In PowerShell:

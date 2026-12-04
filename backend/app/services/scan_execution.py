@@ -41,6 +41,7 @@ class ScanJobSnapshot:
     branch: str
     scan_profile: str
     attempt_count: int
+    source_event: str = "manual"
 
 
 class ScanExecutionContext:
@@ -206,6 +207,7 @@ def process_scan_job(
             commit_sha=job.commit_sha,
             branch=job.branch,
             scan_profile=job.scan_profile,
+            source_event=job.source_event,
             attempt_count=attempt,
         )
         db.commit()

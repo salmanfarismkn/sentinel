@@ -1,5 +1,6 @@
 from app.db.base import Base
 from app.db.models.audit import AuditEvent
+from app.db.models.ci import CIRepositoryCredential
 from app.db.models.container import (
     ContainerFinding,
     ContainerImage,
@@ -68,6 +69,7 @@ __all__ = [
     "AuditEvent",
     "Base",
     "CISAKnownExploitedVulnerability",
+    "CIRepositoryCredential",
     "ContainerFinding",
     "ContainerImage",
     "ContainerImageStatus",

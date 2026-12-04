@@ -7,7 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
-    Repository,
+    ContainerFinding,
+    ContainerImage,
+    ContainerScan,
+    ContainerScanState,
+)
+from app.db.models import (
     ScanJob,
     ScanJobStage,
     ScanJobStageState,
@@ -171,6 +176,50 @@ def test_policy_evaluates_all_rules_and_resolves_conflicts_to_block() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("field", "source", "value", "fields"),
+    [
+        ("kev_listed", "vulnerability", True, {"kev_listed": True}),
+        ("risk_score", "vulnerability", 91.0, {"risk_score": 91.0}),
+        ("secret_detected", "secret", True, {"secret_detected": True}),
+        (
+            "container_misconfiguration",
+            "container_misconfiguration",
+            True,
+            {"container_misconfiguration": True},
+        ),
+        ("dependency_anomaly", "dependency", True, {"dependency_anomaly": True}),
+    ],
+)
+def test_policy_fields_cover_external_security_evidence(
+    field: str,
+    source: str,
+    value: bool | float,
+    fields: dict[str, bool | float],
+) -> None:
+    definition = PolicyDefinition.model_validate(
+        {
+            "name": f"require-{field}",
+            "rules": [
+                {
+                    "id": f"require-{field}",
+                    "condition": {"field": field, "operator": "equals", "value": value},
+                    "action": "BLOCK",
+                    "on_missing": "WARN",
+                }
+            ],
+        }
+    )
+    result = evaluate_policy(
+        definition,
+        [PolicyFact(source=source, finding_id=uuid4(), fields=fields)],
+        evaluated_at=EVALUATED_AT,
+    )
+
+    assert result["decision"].value == "BLOCK"
+    assert result["triggered_rules"][0]["reason"] == "condition_matched"
+
+
 def test_missing_evidence_uses_explicit_missing_action_and_is_recorded() -> None:
     definition = PolicyDefinition.model_validate(
         {
@@ -195,6 +244,44 @@ def test_missing_evidence_uses_explicit_missing_action_and_is_recorded() -> None
     assert result["decision"].value == "BLOCK"
     assert result["triggered_rules"][0]["reason"] == "missing_evidence"
     assert result["rejected_evidence"][0]["field"] == "provenance_verified"
+
+
+def test_time_limited_exception_can_suppress_missing_evidence_action() -> None:
+    definition = PolicyDefinition.model_validate(
+        {
+            "name": "require-provenance",
+            "rules": [
+                {
+                    "id": "require-attestation",
+                    "condition": {
+                        "field": "provenance_verified",
+                        "operator": "equals",
+                        "value": True,
+                    },
+                    "action": "PASS",
+                    "on_missing": "BLOCK",
+                }
+            ],
+        }
+    )
+
+    class ExceptionRecord:
+        id = uuid4()
+        rule_id = "require-attestation"
+        repository_id = None
+        finding_id = None
+        expires_at = EVALUATED_AT + timedelta(days=1)
+        revoked_at = None
+
+    result = evaluate_policy(
+        definition,
+        [],
+        exceptions=[ExceptionRecord()],
+        evaluated_at=EVALUATED_AT,
+    )
+
+    assert result["decision"].value == "PASS"
+    assert result["rejected_evidence"][0]["reason"] == "active_exception"
 
 
 def test_active_exception_suppresses_match_but_expired_exception_does_not() -> None:
@@ -331,9 +418,11 @@ def test_policy_crud_versions_decision_history_and_tenant_isolation(
 
 def test_policy_exception_api_requires_future_expiry_and_is_audited(
     client: TestClient,
+    database_engine,
 ) -> None:
     headers = _headers(client, "exception-owner@example.com")
-    tenant_id, _repository_id = _tenant_and_repository(client, headers)
+    tenant_id, repository_id = _tenant_and_repository(client, headers)
+    scan_id = _completed_scan(database_engine, tenant_id, repository_id)
     policy = client.post(
         f"/api/v1/tenants/{tenant_id}/policies",
         headers=headers,
@@ -363,3 +452,137 @@ def test_policy_exception_api_requires_future_expiry_and_is_audited(
         },
     )
     assert expired.status_code == 422
+
+    required = client.post(
+        f"/api/v1/tenants/{tenant_id}/policies",
+        headers=headers,
+        json={
+            "name": "require-provenance",
+            "rules": [
+                {
+                    "id": "require-attestation",
+                    "condition": {
+                        "field": "provenance_verified",
+                        "operator": "equals",
+                        "value": True,
+                    },
+                    "action": "PASS",
+                    "on_missing": "BLOCK",
+                }
+            ],
+        },
+    )
+    required_id = required.json()["id"]
+    before_exception = client.post(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{scan_id}/policy-decisions",
+        headers=headers,
+        json={"policy_id": required_id},
+    )
+    assert before_exception.json()["decision"] == "BLOCK"
+
+    exception = client.post(
+        f"/api/v1/tenants/{tenant_id}/policies/{required_id}/exceptions",
+        headers=headers,
+        json={
+            "rule_id": "require-attestation",
+            "repository_id": repository_id,
+            "justification": "Temporary documented attestation migration",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        },
+    )
+    assert exception.status_code == 201, exception.text
+    with_exception = client.post(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{scan_id}/policy-decisions",
+        headers=headers,
+        json={"policy_id": required_id},
+    )
+    assert with_exception.json()["decision"] == "PASS"
+    assert any(
+        item["reason"] == "active_exception"
+        for item in with_exception.json()["rejected_evidence"]
+    )
+
+    revoked = client.post(
+        f"/api/v1/tenants/{tenant_id}/policy-exceptions/{exception.json()['id']}/revoke",
+        headers=headers,
+    )
+    assert revoked.status_code == 200
+    after_revoke = client.post(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{scan_id}/policy-decisions",
+        headers=headers,
+        json={"policy_id": required_id},
+    )
+    assert after_revoke.json()["decision"] == "BLOCK"
+
+
+def test_container_scan_findings_can_trigger_policy_decisions(
+    client: TestClient,
+    database_engine,
+) -> None:
+    headers = _headers(client, "container-policy-owner@example.com")
+    tenant_id, repository_id = _tenant_and_repository(client, headers)
+    scan_id = _completed_scan(database_engine, tenant_id, repository_id)
+    policy = client.post(
+        f"/api/v1/tenants/{tenant_id}/policies",
+        headers=headers,
+        json={
+            "name": "container-hardening",
+            "rules": [
+                {
+                    "id": "block-misconfiguration",
+                    "condition": {
+                        "field": "container_misconfiguration",
+                        "operator": "equals",
+                        "value": True,
+                    },
+                    "action": "BLOCK",
+                    "on_missing": "WARN",
+                }
+            ],
+        },
+    )
+    assert policy.status_code == 201, policy.text
+
+    with Session(database_engine) as db:
+        image = ContainerImage(
+            tenant_id=UUID(tenant_id),
+            repository_id=UUID(repository_id),
+            reference="ghcr.io/acme/app:latest",
+            registry_host="ghcr.io",
+        )
+        db.add(image)
+        db.flush()
+        container_scan = ContainerScan(
+            tenant_id=UUID(tenant_id),
+            repository_id=UUID(repository_id),
+            image_id=image.id,
+            state=ContainerScanState.COMPLETED,
+            max_attempts=3,
+        )
+        db.add(container_scan)
+        db.flush()
+        finding = ContainerFinding(
+            tenant_id=UUID(tenant_id),
+            container_scan_id=container_scan.id,
+            fingerprint="b" * 64,
+            finding_type="MISCONFIGURATION",
+            vulnerability_id="AVD-TEST-1",
+            misconfiguration_type="dockerfile",
+        )
+        db.add(finding)
+        db.commit()
+        container_scan_id = container_scan.id
+
+    evaluated = client.post(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{scan_id}/policy-decisions",
+        headers=headers,
+        json={
+            "policy_id": policy.json()["id"],
+            "container_scan_id": str(container_scan_id),
+        },
+    )
+
+    assert evaluated.status_code == 201, evaluated.text
+    assert evaluated.json()["decision"] == "BLOCK"
+    assert evaluated.json()["container_scan_id"] == str(container_scan_id)
+    assert evaluated.json()["relevant_findings"][0]["source"] == "container_misconfiguration"

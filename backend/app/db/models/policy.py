@@ -2,7 +2,17 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import Uuid
 
@@ -14,6 +24,7 @@ class SecurityPolicy(Base):
     __table_args__ = (
         UniqueConstraint("tenant_id", "name", name="uq_security_policies_tenant_name"),
         Index("ix_security_policies_tenant_active", "tenant_id", "active"),
+        CheckConstraint("latest_version >= 1", name="ck_security_policies_latest_version"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -38,6 +49,7 @@ class SecurityPolicyVersion(Base):
     __tablename__ = "security_policy_versions"
     __table_args__ = (
         UniqueConstraint("policy_id", "version", name="uq_security_policy_versions_policy_version"),
+        CheckConstraint("version >= 1", name="ck_security_policy_versions_version"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -62,6 +74,10 @@ class SecurityPolicyException(Base):
             "policy_id",
             "expires_at",
             "revoked_at",
+        ),
+        CheckConstraint(
+            "length(trim(justification)) >= 8",
+            name="ck_security_policy_exceptions_justification",
         ),
     )
 
@@ -98,6 +114,11 @@ class SecurityPolicyDecision(Base):
             "evaluated_at",
         ),
         Index("ix_security_policy_decisions_scan", "scan_id"),
+        CheckConstraint("policy_version >= 1", name="ck_security_policy_decisions_version"),
+        CheckConstraint(
+            "decision IN ('PASS', 'WARN', 'BLOCK')",
+            name="ck_security_policy_decisions_decision",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

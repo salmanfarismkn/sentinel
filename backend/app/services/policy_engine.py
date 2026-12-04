@@ -99,6 +99,31 @@ def _exception_is_active(exception: Any, *, now: datetime) -> bool:
     return expires_at > now
 
 
+def _matching_exception(
+    exceptions: list[Any],
+    *,
+    rule_id: str,
+    repository_id: UUID | None,
+    finding_id: UUID | None,
+) -> Any | None:
+    return next(
+        (
+            exception
+            for exception in exceptions
+            if exception.rule_id == rule_id
+            and (
+                exception.repository_id is None
+                or exception.repository_id == repository_id
+            )
+            and (
+                exception.finding_id is None
+                or exception.finding_id == finding_id
+            )
+        ),
+        None,
+    )
+
+
 def evaluate_policy(
     definition: PolicyDefinition,
     facts: list[PolicyFact],
@@ -126,23 +151,47 @@ def evaluate_policy(
             fact for fact in facts if fact.source in FIELD_SOURCES[condition.field]
         ]
         if not applicable:
+            missing_exception = _matching_exception(
+                active_exceptions,
+                rule_id=rule.id,
+                repository_id=repository_id,
+                finding_id=None,
+            )
             rejected.append(
                 {
                     "rule_id": rule.id,
-                    "reason": "missing_evidence",
+                    "reason": (
+                        "active_exception"
+                        if missing_exception is not None
+                        else "missing_evidence"
+                    ),
                     "field": condition.field.value,
                     "detail": "No applicable scan evidence was available.",
+                    "exception_id": (
+                        str(missing_exception.id)
+                        if missing_exception is not None
+                        else None
+                    ),
                 }
             )
             triggered.append(
                 {
                     "rule_id": rule.id,
-                    "action": rule.on_missing.value,
-                    "reason": "missing_evidence",
+                    "action": (
+                        PolicyAction.PASS.value
+                        if missing_exception is not None
+                        else rule.on_missing.value
+                    ),
+                    "reason": (
+                        "condition_matched_exception_applied"
+                        if missing_exception is not None
+                        else "missing_evidence"
+                    ),
                     "finding_ids": [],
                 }
             )
-            applied_actions.append(rule.on_missing)
+            if missing_exception is None:
+                applied_actions.append(rule.on_missing)
             continue
 
         matched_ids: list[str] = []
@@ -178,21 +227,11 @@ def evaluate_policy(
                 continue
 
             matched_count += 1
-            matched_exception = next(
-                (
-                    exception
-                    for exception in active_exceptions
-                    if exception.rule_id == rule.id
-                    and (
-                        exception.repository_id is None
-                        or exception.repository_id == repository_id
-                    )
-                    and (
-                        exception.finding_id is None
-                        or exception.finding_id == fact.finding_id
-                    )
-                ),
-                None,
+            matched_exception = _matching_exception(
+                active_exceptions,
+                rule_id=rule.id,
+                repository_id=repository_id,
+                finding_id=fact.finding_id,
             )
             finding_key = str(fact.finding_id) if fact.finding_id else "scan"
             finding_record = relevant.setdefault(
@@ -241,15 +280,37 @@ def evaluate_policy(
                 }
             )
         elif missing_count == len(applicable):
-            triggered.append(
-                {
-                    "rule_id": rule.id,
-                    "action": rule.on_missing.value,
-                    "reason": "missing_evidence",
-                    "finding_ids": [],
-                }
+            missing_exception = _matching_exception(
+                active_exceptions,
+                rule_id=rule.id,
+                repository_id=repository_id,
+                finding_id=None,
             )
-            applied_actions.append(rule.on_missing)
+            triggered.append({
+                "rule_id": rule.id,
+                "action": (
+                    PolicyAction.PASS.value
+                    if missing_exception is not None
+                    else rule.on_missing.value
+                ),
+                "reason": (
+                    "condition_matched_exception_applied"
+                    if missing_exception is not None
+                    else "missing_evidence"
+                ),
+                "finding_ids": [],
+            })
+            if missing_exception is not None:
+                rejected.append(
+                    {
+                        "rule_id": rule.id,
+                        "reason": "active_exception",
+                        "exception_id": str(missing_exception.id),
+                        "field": condition.field.value,
+                    }
+                )
+            else:
+                applied_actions.append(rule.on_missing)
 
     decision = max(applied_actions or [PolicyAction.PASS], key=ACTION_PRIORITY.__getitem__)
     return {
@@ -299,15 +360,27 @@ def collect_scan_facts(
                 .order_by(ScanVulnerabilityFinding.id)
             )
         )
-        for finding in findings:
-            assessment = db.get(VulnerabilityRiskAssessment, finding.id)
-            intelligence = list(
-                db.scalars(
-                    select(VulnerabilityFindingIntelligence).where(
-                        VulnerabilityFindingIntelligence.finding_id == finding.id
-                    )
+        finding_ids = [finding.id for finding in findings]
+        assessments = {
+            item.finding_id: item
+            for item in db.scalars(
+                select(VulnerabilityRiskAssessment).where(
+                    VulnerabilityRiskAssessment.finding_id.in_(finding_ids)
                 )
             )
+        } if finding_ids else {}
+        intelligence_by_finding = {
+            item.finding_id: item
+            for item in db.scalars(
+                select(VulnerabilityFindingIntelligence).where(
+                    VulnerabilityFindingIntelligence.finding_id.in_(finding_ids),
+                    VulnerabilityFindingIntelligence.provider == IntelligenceProvider.CISA_KEV,
+                )
+            )
+        } if finding_ids else {}
+        for finding in findings:
+            assessment = assessments.get(finding.id)
+            kev = intelligence_by_finding.get(finding.id)
             facts.append(
                 PolicyFact(
                     source="vulnerability",
@@ -315,30 +388,30 @@ def collect_scan_facts(
                     fields={
                         "finding_type": "vulnerability",
                         "severity": finding.severity.upper() if finding.severity else None,
-                        "kev_listed": _kev_value(intelligence),
+                        "kev_listed": _kev_value([kev] if kev is not None else []),
                         "risk_score": assessment.score if assessment is not None else None,
                     },
                 )
             )
 
-    secret_occurrences = list(
-        db.execute(
-            select(SecretFinding, SecretFindingOccurrence)
+    secret_findings = list(
+        db.scalars(
+            select(SecretFinding)
             .join(
                 SecretFindingOccurrence,
                 SecretFindingOccurrence.finding_id == SecretFinding.id,
             )
             .where(
                 SecretFinding.tenant_id == job.tenant_id,
+                SecretFinding.repository_id == job.repository_id,
                 SecretFindingOccurrence.scan_job_id == job.id,
             )
+            .distinct()
             .order_by(SecretFinding.id)
         )
     )
     secret_ids: set[UUID] = set()
-    for finding, _occurrence in secret_occurrences:
-        if finding.id in secret_ids:
-            continue
+    for finding in secret_findings:
         secret_ids.add(finding.id)
         facts.append(
             PolicyFact(
@@ -372,7 +445,9 @@ def collect_scan_facts(
     if current_sbom_id is not None:
         comparison_id = db.scalar(
             select(ScanSBOMComparison.id).where(
-                ScanSBOMComparison.current_sbom_id == current_sbom_id
+                ScanSBOMComparison.current_sbom_id == current_sbom_id,
+                ScanSBOMComparison.tenant_id == job.tenant_id,
+                ScanSBOMComparison.repository_id == job.repository_id,
             )
         )
         if comparison_id is not None:

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import ADMIN_ROLES, READ_ROLES, get_current_user, require_tenant_roles
 from app.core.logging import get_logger
 from app.db.models import (
+    ContainerImage,
     ContainerScan,
     ContainerScanState,
     ContainerFinding,
@@ -364,62 +365,63 @@ def create_policy_exception(
             raise HTTPException(status_code=404, detail="Repository not found")
     if payload.finding_id is not None:
         finding_id = payload.finding_id
-        finding_exists = any(
-            (
-                db.scalar(
-                    select(ScanVulnerabilityFinding.id)
-                    .join(
-                        VulnerabilityScan,
-                        VulnerabilityScan.id
-                        == ScanVulnerabilityFinding.vulnerability_scan_id,
-                    )
-                    .where(
-                        ScanVulnerabilityFinding.id == finding_id,
-                        VulnerabilityScan.tenant_id == tenant_id,
-                        VulnerabilityScan.repository_id == payload.repository_id
-                        if payload.repository_id is not None
-                        else VulnerabilityScan.tenant_id == tenant_id,
-                    )
-                ),
-                db.scalar(
-                    select(SecretFinding.id).where(
-                        SecretFinding.id == finding_id,
-                        SecretFinding.tenant_id == tenant_id,
-                        SecretFinding.repository_id == payload.repository_id
-                        if payload.repository_id is not None
-                        else SecretFinding.tenant_id == tenant_id,
-                    )
-                ),
-                db.scalar(
-                    select(ContainerFinding.id)
-                    .join(
-                        ContainerScan,
-                        ContainerScan.id == ContainerFinding.container_scan_id,
-                    )
-                    .where(
-                        ContainerFinding.id == finding_id,
-                        ContainerScan.tenant_id == tenant_id,
-                        ContainerScan.repository_id == payload.repository_id
-                        if payload.repository_id is not None
-                        else ContainerScan.tenant_id == tenant_id,
-                    )
-                ),
-                db.scalar(
-                    select(ScanDependencyChange.id)
-                    .join(
-                        ScanSBOMComparison,
-                        ScanSBOMComparison.id == ScanDependencyChange.comparison_id,
-                    )
-                    .where(
-                        ScanDependencyChange.id == finding_id,
-                        ScanSBOMComparison.tenant_id == tenant_id,
-                        ScanSBOMComparison.repository_id == payload.repository_id
-                        if payload.repository_id is not None
-                        else ScanSBOMComparison.tenant_id == tenant_id,
-                    )
-                ),
-            )
+        repository_filter = (
+            [payload.repository_id]
+            if payload.repository_id is not None
+            else []
         )
+        vulnerability_filters = [
+            ScanVulnerabilityFinding.id == finding_id,
+            VulnerabilityScan.tenant_id == tenant_id,
+        ]
+        secret_filters = [
+            SecretFinding.id == finding_id,
+            SecretFinding.tenant_id == tenant_id,
+        ]
+        container_filters = [
+            ContainerFinding.id == finding_id,
+            ContainerScan.tenant_id == tenant_id,
+            ContainerImage.tenant_id == tenant_id,
+            ContainerImage.repository_id == ContainerScan.repository_id,
+        ]
+        dependency_filters = [
+            ScanDependencyChange.id == finding_id,
+            ScanSBOMComparison.tenant_id == tenant_id,
+        ]
+        if repository_filter:
+            repository_id = repository_filter[0]
+            vulnerability_filters.append(VulnerabilityScan.repository_id == repository_id)
+            secret_filters.append(SecretFinding.repository_id == repository_id)
+            container_filters.append(ContainerScan.repository_id == repository_id)
+            dependency_filters.append(ScanSBOMComparison.repository_id == repository_id)
+        finding_exists = db.scalar(
+            select(ScanVulnerabilityFinding.id)
+            .join(
+                VulnerabilityScan,
+                VulnerabilityScan.id == ScanVulnerabilityFinding.vulnerability_scan_id,
+            )
+            .where(*vulnerability_filters)
+        ) is not None
+        if not finding_exists:
+            finding_exists = db.scalar(
+                select(SecretFinding.id).where(*secret_filters)
+            ) is not None
+        if not finding_exists:
+            finding_exists = db.scalar(
+                select(ContainerFinding.id)
+                .join(ContainerScan, ContainerScan.id == ContainerFinding.container_scan_id)
+                .join(ContainerImage, ContainerImage.id == ContainerScan.image_id)
+                .where(*container_filters)
+            ) is not None
+        if not finding_exists:
+            finding_exists = db.scalar(
+                select(ScanDependencyChange.id)
+                .join(
+                    ScanSBOMComparison,
+                    ScanSBOMComparison.id == ScanDependencyChange.comparison_id,
+                )
+                .where(*dependency_filters)
+            ) is not None
         if not finding_exists:
             raise HTTPException(status_code=404, detail="Finding not found")
     exception = SecurityPolicyException(
@@ -552,10 +554,14 @@ def evaluate_scan_policy(
     container_scan = None
     if payload.container_scan_id is not None:
         container_scan = db.scalar(
-            select(ContainerScan).where(
+            select(ContainerScan)
+            .join(ContainerImage, ContainerImage.id == ContainerScan.image_id)
+            .where(
                 ContainerScan.id == payload.container_scan_id,
                 ContainerScan.tenant_id == tenant_id,
                 ContainerScan.repository_id == job.repository_id,
+                ContainerImage.tenant_id == tenant_id,
+                ContainerImage.repository_id == job.repository_id,
             )
         )
         if container_scan is None:

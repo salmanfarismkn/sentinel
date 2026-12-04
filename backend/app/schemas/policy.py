@@ -165,8 +165,8 @@ class PolicyExceptionCreateRequest(APIModel):
     def validate_exception(self) -> "PolicyExceptionCreateRequest":
         if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
             raise ValueError("expires_at must include a timezone")
-        if not self.justification.strip():
-            raise ValueError("A justification is required")
+        if len(self.justification.strip()) < 8:
+            raise ValueError("A justification must contain at least 8 non-whitespace characters")
         return self
 
 

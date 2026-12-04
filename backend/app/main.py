@@ -6,6 +6,8 @@ from fastapi import FastAPI
 from app.api.routes.auth import router as auth_router
 from app.api.routes.dependency_history import router as dependency_history_router
 from app.api.routes.containers import router as containers_router
+from app.api.routes.ci import router as ci_router
+from app.api.routes.ci_credentials import router as ci_credentials_router
 from app.api.routes.health import router as health_router
 from app.api.routes.repositories import router as repositories_router
 from app.api.routes.policies import router as policies_router
@@ -54,6 +56,8 @@ def create_app() -> FastAPI:
     application.include_router(security_intelligence_router)
     application.include_router(secrets_router)
     application.include_router(policies_router)
+    application.include_router(ci_credentials_router)
+    application.include_router(ci_router)
     return application
 
 

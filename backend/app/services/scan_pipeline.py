@@ -1,4 +1,3 @@
-import hashlib
 import re
 from pathlib import Path
 from uuid import UUID
@@ -11,8 +10,6 @@ from app.core.logging import get_logger
 from app.db.models import (
     RepositoryProvider,
     ScanSBOM,
-    ScanSBOMComponent,
-    ScanSBOMDependency,
 )
 from app.integrations.github.client import GitHubAPIClient, GitHubAPIError
 from app.integrations.github.credentials import (
@@ -37,6 +34,7 @@ from app.services.sbom_artifacts import (
 from app.services.sbom_validation import NormalizedSBOM, normalize_sbom
 from app.services.vulnerability_analysis import analyze_vulnerabilities
 from app.services.scan_execution import ScanExecutionContext, ScanJobSnapshot
+from app.services.sbom_persistence import add_sbom_records
 
 logger = get_logger(__name__)
 _REPOSITORY_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -146,53 +144,16 @@ def _persist_sbom(
                 db.delete(existing)
                 db.flush()
 
-            sbom = ScanSBOM(
+            sbom = add_sbom_records(
+                db,
                 tenant_id=job.tenant_id,
                 repository_id=job.repository_id,
                 scan_job_id=job.id,
                 commit_sha=job.commit_sha,
-                generated_at=normalized.generated_at,
-                format="CycloneDX",
+                content_size_bytes=len(content),
                 sha256=sha256,
                 artifact_key=artifact_key,
-                artifact_size_bytes=len(content),
-                component_count=len(normalized.components),
-                dependency_count=len(normalized.dependencies),
-                tool_name="syft",
-                tool_version=normalized.tool_version,
-            )
-            db.add(sbom)
-            db.flush()
-
-            db.add_all(
-                [
-                    ScanSBOMComponent(
-                        scan_sbom_id=sbom.id,
-                        component_key=component.component_key,
-                        bom_ref=component.bom_ref,
-                        name=component.name,
-                        version=component.version,
-                        type=component.type,
-                        purl=component.purl,
-                        scope=component.scope,
-                        supplier=component.supplier,
-                        licenses=component.licenses,
-                        hashes=component.hashes,
-                    )
-                    for component in normalized.components
-                ]
-            )
-            db.add_all(
-                [
-                    ScanSBOMDependency(
-                        scan_sbom_id=sbom.id,
-                        source_key=hashlib.sha256(source_ref.encode("utf-8")).hexdigest(),
-                        target_key=hashlib.sha256(target_ref.encode("utf-8")).hexdigest(),
-                        source_ref=source_ref,
-                        target_ref=target_ref,
-                    )
-                    for source_ref, target_ref in normalized.dependencies
-                ]
+                normalized=normalized,
             )
             persisted_sbom_id = sbom.id
             db.commit()
@@ -216,6 +177,37 @@ def _persist_sbom(
 
 def execute_scan_job(job: ScanJobSnapshot, context: ScanExecutionContext) -> None:
     settings = config.get_settings()
+    if job.source_event == "github_actions_sbom":
+        with context.session_factory() as db:
+            sbom = db.scalar(
+                select(ScanSBOM).where(
+                    ScanSBOM.scan_job_id == job.id,
+                    ScanSBOM.tenant_id == job.tenant_id,
+                    ScanSBOM.repository_id == job.repository_id,
+                    ScanSBOM.commit_sha == job.commit_sha,
+                )
+            )
+            if sbom is None:
+                raise SBOMPersistenceError
+            sbom_id = sbom.id
+        context.run_stage(
+            "dependency_analysis",
+            lambda _: create_dependency_comparison(
+                sbom_id,
+                session_factory=context.session_factory,
+            ),
+        )
+        context.run_stage(
+            "vulnerabilities",
+            lambda workspace: analyze_vulnerabilities(
+                job=job,
+                sbom_id=sbom_id,
+                workspace=workspace,
+                session_factory=context.session_factory,
+                adapter=GrypeAdapter(),
+            ),
+        )
+        return
     if job.repository_provider != RepositoryProvider.GITHUB:
         raise GitHubRepositoryUnavailable
 
