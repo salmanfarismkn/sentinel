@@ -1,19 +1,22 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core import config
 from app.db.models import (
     CIRepositoryCredential,
     ScanJob,
     ScanJobOutbox,
+    ScanJobStage,
     ScanJobState,
 )
+from app.services import scan_pipeline
+from app.services.scan_execution import process_scan_job
 
 PASSWORD = "correct-horse-battery-staple"
 COMMIT = "a" * 40
@@ -69,11 +72,18 @@ def _create_credential(
     repository_id: str,
     *,
     name: str = "github-actions",
+    scopes: list[str] | None = None,
+    expires_at: datetime | None = None,
 ) -> dict:
+    payload: dict[str, object] = {"name": name}
+    if scopes is not None:
+        payload["scopes"] = scopes
+    if expires_at is not None:
+        payload["expires_at"] = expires_at.isoformat()
     response = client.post(
         f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials",
         headers=headers,
-        json={"name": name},
+        json=payload,
     )
     assert response.status_code == 201, response.text
     return response.json()
@@ -238,9 +248,74 @@ def test_ci_credential_cannot_submit_for_another_repository(
     assert response.status_code == 404
 
 
+def test_ci_credential_admin_scope_and_expiry_enforcement(
+    client: TestClient,
+    database_engine,
+) -> None:
+    owner_headers = _owner_headers(client, "ci-admin@example.com")
+    tenant_id, repository_id = _repository(client, owner_headers)
+
+    developer_email = "ci-developer@example.com"
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={"email": developer_email, "password": PASSWORD},
+    )
+    assert registered.status_code == 201
+    membership = client.post(
+        f"/api/v1/tenants/{tenant_id}/memberships",
+        headers=owner_headers,
+        json={"email": developer_email, "role": "DEVELOPER"},
+    )
+    assert membership.status_code == 201, membership.text
+    developer_login = client.post(
+        "/api/v1/auth/token",
+        json={"email": developer_email, "password": PASSWORD},
+    )
+    assert developer_login.status_code == 200
+    developer_headers = {
+        "Authorization": f"Bearer {developer_login.json()['access_token']}"
+    }
+    unauthorized_create = client.post(
+        f"/api/v1/tenants/{tenant_id}/repositories/{repository_id}/ci-credentials",
+        headers=developer_headers,
+        json={"name": "developer-must-not-create"},
+    )
+    assert unauthorized_create.status_code == 403
+
+    expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+    credential = _create_credential(
+        client,
+        owner_headers,
+        tenant_id,
+        repository_id,
+        name="read-only",
+        scopes=["scan:read"],
+        expires_at=expires_at,
+    )
+    submit_forbidden = _submit(
+        client,
+        repository_id=repository_id,
+        token=credential["token"],
+        content=_make_sbom(),
+    )
+    assert submit_forbidden.status_code == 403
+
+    with Session(database_engine) as db:
+        stored_credential = db.get(CIRepositoryCredential, UUID(credential["id"]))
+        assert stored_credential is not None
+        stored_credential.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    expired = client.get(
+        f"/api/v1/ci/scan-submissions/{uuid4()}",
+        headers={"Authorization": f"Bearer {credential['token']}"},
+    )
+    assert expired.status_code == 401
+
+
 def test_ci_gate_returns_policy_decision_and_analysis_errors_as_error(
     client: TestClient,
     database_engine,
+    monkeypatch,
     tmp_path: Path,
 ) -> None:
     config.get_settings().sbom_artifact_dir = str(tmp_path / "artifacts")
@@ -255,6 +330,38 @@ def test_ci_gate_returns_policy_decision_and_analysis_errors_as_error(
     )
     assert submission.status_code == 202, submission.text
     scan_id = submission.json()["scan_id"]
+
+    vulnerability_calls: list[dict[str, object]] = []
+
+    def fake_vulnerability_analysis(**kwargs: object) -> None:
+        vulnerability_calls.append(kwargs)
+
+    monkeypatch.setattr(
+        scan_pipeline,
+        "analyze_vulnerabilities",
+        fake_vulnerability_analysis,
+    )
+    process_scan_job(
+        UUID(scan_id),
+        session_factory=sessionmaker(
+            bind=database_engine,
+            autoflush=False,
+            expire_on_commit=False,
+        ),
+    )
+    with Session(database_engine) as db:
+        job = db.get(ScanJob, UUID(scan_id))
+        assert job is not None
+        assert job.state == ScanJobState.COMPLETED
+        stage_names = list(
+            db.scalars(
+                select(ScanJobStage.stage_name).where(
+                    ScanJobStage.scan_job_id == UUID(scan_id)
+                )
+            )
+        )
+        assert set(stage_names) == {"dependency_analysis", "vulnerabilities"}
+    assert len(vulnerability_calls) == 1
 
     policy_response = client.post(
         f"/api/v1/tenants/{tenant_id}/policies",
@@ -277,13 +384,6 @@ def test_ci_gate_returns_policy_decision_and_analysis_errors_as_error(
     )
     assert policy_response.status_code == 201, policy_response.text
     policy_id = policy_response.json()["id"]
-
-    with Session(database_engine) as db:
-        job = db.get(ScanJob, UUID(scan_id))
-        assert job is not None
-        job.state = ScanJobState.COMPLETED
-        job.completed_at = datetime.now(timezone.utc)
-        db.commit()
 
     decision = client.post(
         f"/api/v1/ci/scan-submissions/{scan_id}/decision",

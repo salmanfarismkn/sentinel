@@ -562,7 +562,10 @@ The caller needs only `contents: read` and must pass `SENTINEL_TOKEN` as a
 secret. Do not expose this repository secret to untrusted fork pull requests;
 the sample workflow fails closed when the credential is unavailable. The
 Sentinel credential must have the three scopes above and must belong to the
-registered repository associated with this workflow.
+registered repository associated with this workflow. The sample client
+requires HTTPS for Sentinel except when the URL is loopback (`localhost` or
+`127.0.0.1`) for local development; it rejects redirects to prevent forwarding
+the bearer token to another host.
 
 The client polls with bounded exponential backoff and a 20-minute default
 deadline (`SENTINEL_POLICY_TIMEOUT_SECONDS`, maximum 60 minutes). Exit codes

@@ -24,11 +24,12 @@ class FakeResponse:
     def __enter__(self) -> "FakeResponse":
         return self
 
-    def __exit__(self, *_args: object) -> None:
+    def __exit__(self, *args: object) -> None:
+        del args
         return None
 
-    def read(self, _limit: int) -> bytes:
-        return self._content
+    def read(self, limit: int) -> bytes:
+        return self._content[:limit]
 
 
 def _fake_network(
@@ -157,7 +158,8 @@ def test_ci_client_times_out_while_waiting_for_scan(
     requests = _fake_network(monkeypatch, queued_polls=5)
     timestamps = iter([0.0, 0.0, 0.0, 0.0, 1.1])
     monkeypatch.setattr(sentinel_gate.time, "monotonic", lambda: next(timestamps))
-    monkeypatch.setattr(sentinel_gate.time, "sleep", lambda _seconds: None)
+    delays: list[float] = []
+    monkeypatch.setattr(sentinel_gate.time, "sleep", delays.append)
     sbom = tmp_path / "sbom.cdx.json"
     sbom.write_text('{"bomFormat":"CycloneDX"}', encoding="utf-8")
 
@@ -173,3 +175,11 @@ def test_ci_client_times_out_while_waiting_for_scan(
             timeout_seconds=1,
         )
     assert len(requests) == 2
+    assert delays == [1]
+
+
+def test_ci_client_requires_tls_except_for_loopback() -> None:
+    with pytest.raises(sentinel_gate.GateError, match="sentinel_url_must_use_https"):
+        sentinel_gate._validate_base_url("http://sentinel.example")
+    sentinel_gate._validate_base_url("http://localhost:8000")
+    sentinel_gate._validate_base_url("https://sentinel.example")

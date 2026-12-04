@@ -9,8 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PASS_EXIT = 0
 BLOCK_EXIT = 10
@@ -23,11 +23,53 @@ class GateError(Exception):
     """A safe, user-facing CI gate error without response bodies or credentials."""
 
 
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        del req, fp, code, msg, headers, newurl
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_RejectRedirects())
+urlopen = _NO_REDIRECT_OPENER.open
+
+
 def _environment(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise GateError("configuration_missing")
     return value
+
+
+def _validate_base_url(value: str) -> None:
+    try:
+        parsed = urlsplit(value)
+    except ValueError as error:
+        raise GateError("invalid_sentinel_url") from error
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not parsed.hostname
+    ):
+        raise GateError("invalid_sentinel_url")
+    if parsed.scheme == "https":
+        return
+    if parsed.scheme == "http" and parsed.hostname.casefold() in {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    }:
+        return
+    raise GateError("sentinel_url_must_use_https")
 
 
 def _request_json(
@@ -79,6 +121,7 @@ def run_gate(
 ) -> tuple[int, dict[str, Any]]:
     if timeout_seconds < 1:
         raise GateError("invalid_timeout")
+    _validate_base_url(base_url)
     if not COMMIT_PATTERN.fullmatch(commit_sha):
         raise GateError("invalid_commit_sha")
     if not branch or len(branch) > 255:
