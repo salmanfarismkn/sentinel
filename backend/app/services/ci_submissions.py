@@ -234,6 +234,7 @@ def create_ci_policy_decision(
         rejected_evidence=result["rejected_evidence"],
         relevant_findings=result["relevant_findings"],
         evaluated_at=now,
+        evaluation_source="CI",
         created_by_user_id=credential.created_by_user_id,
     )
     db.add(decision)

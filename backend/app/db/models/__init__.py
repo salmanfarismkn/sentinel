@@ -32,6 +32,7 @@ from app.db.models.repository import (
 )
 from app.db.models.risk import VulnerabilityRiskAssessment, VulnerabilityRiskContext
 from app.db.models.secret import SecretFinding, SecretFindingOccurrence, SecretFindingStatus
+from app.db.models.security_event import SecurityEvent
 from app.db.models.scan_job import (
     ScanJob,
     ScanJobOutbox,
@@ -100,6 +101,7 @@ __all__ = [
     "SecurityPolicyDecision",
     "SecurityPolicyException",
     "SecurityPolicyVersion",
+    "SecurityEvent",
     "SecretFinding",
     "SecretFindingOccurrence",
     "SecretFindingStatus",

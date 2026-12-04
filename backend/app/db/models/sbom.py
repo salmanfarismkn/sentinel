@@ -76,6 +76,7 @@ class ScanSBOMComponent(Base):
             name="uq_scan_sbom_components_sbom_key",
         ),
         Index("ix_scan_sbom_components_sbom_name", "scan_sbom_id", "name"),
+        Index("ix_scan_sbom_components_osv_query_key", "osv_query_key"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -90,6 +91,7 @@ class ScanSBOMComponent(Base):
     version: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     type: Mapped[str] = mapped_column(String(64), nullable=False)
     purl: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    osv_query_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scope: Mapped[str | None] = mapped_column(String(32), nullable=True)
     supplier: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     licenses: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)

@@ -60,6 +60,7 @@ async function loadOverview(
   ]);
   const problems: string[] = [];
   const canReadAudit = role === "OWNER" || role === "ADMIN" || role === "SECURITY_ANALYST";
+  const hasSecretAccess = canReadSecrets(role);
   const [activityResult] = canReadAudit
     ? await settleRequests([api.auditEvents(token, tenantId, 8, 0)], "Audit activity", problems)
     : [[] as AuditEvent[]];
@@ -92,7 +93,7 @@ async function loadOverview(
   }
 
   const recentRepositoryIds = [...new Set(selectedJobs.map((job) => job.repository_id))];
-  const secretPages = canReadSecrets
+  const secretPages = hasSecretAccess
     ? await settleRequests(
         recentRepositoryIds.map((repositoryId) =>
           api.secretHistory(token, tenantId, repositoryId, 100, 0),
@@ -108,7 +109,7 @@ async function loadOverview(
     "Policy decisions",
     problems,
   );
-  const secretStatus: OverviewData["secretStatus"] = !canReadSecrets
+  const secretStatus: OverviewData["secretStatus"] = !hasSecretAccess
     ? "restricted"
     : !selectedJobs.length
       ? "no-scan-data"
@@ -117,9 +118,12 @@ async function loadOverview(
         : "available";
   const vulnerabilityScansLoaded = vulnerabilityPages.filter((page) => page !== null).length;
   const vulnerabilityDataComplete =
-    selectedJobs.length > 0 && vulnerabilityScansLoaded === selectedJobs.length;
+    selectedJobs.length > 0 &&
+    vulnerabilityScansLoaded === selectedJobs.length &&
+    vulnerabilityPages.every((page) => page !== null && page.findings.length >= page.total);
   const decisionDataComplete =
-    selectedJobs.length > 0 && decisionPages.every((page) => page !== null);
+    selectedJobs.length > 0 &&
+    decisionPages.every((page) => page !== null && page.decisions.length >= page.total);
 
   return {
     repositories,
@@ -367,8 +371,16 @@ export function OverviewPage({
                 </div>
               ) : (
                 <EmptyState
-                  title={!data.activityAvailable ? "Audit data unavailable" : "No recent audit events"}
-                  detail={!data.activityAvailable ? "Audit activity could not be loaded from the tenant API." : "Organization events will appear here as activity is recorded."}
+                  title={!hasAuditAccess
+                    ? "Role-restricted activity"
+                    : !data.activityAvailable
+                      ? "Audit data unavailable"
+                      : "No recent audit events"}
+                  detail={!hasAuditAccess
+                    ? "Audit events are visible only to tenant owners, administrators, and security analysts."
+                    : !data.activityAvailable
+                      ? "Audit activity could not be loaded from the tenant API."
+                      : "Organization events will appear here as activity is recorded."}
                   compact
                 />
               )}

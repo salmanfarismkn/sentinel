@@ -266,6 +266,7 @@ tbody tr:hover { background: #fcfcfe; }
 .empty-state strong { color: #59677e; font-size: 11px; font-weight: 600; }
 .empty-state p { max-width: 390px; margin: 6px auto 0; color: #98a2b1; font-size: 10px; line-height: 1.6; }
 .error-notice { display: flex; align-items: center; justify-content: space-between; gap: 15px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid #f0d7d9; border-radius: 7px; color: #a94e57; background: #fff8f8; font-size: 10px; line-height: 1.5; }
+.partial-warning { margin: 0 0 14px; padding: 10px 12px; border: 1px solid #f1e4c9; border-radius: 7px; color: #8d6b2e; background: #fffaf0; font-size: 10px; line-height: 1.55; }
 .muted { color: #8d98a8; font-size: 10px; }
 
 .content-grid { display: grid; grid-template-columns: minmax(300px, .82fr) minmax(0, 1.5fr); gap: 14px; align-items: start; }

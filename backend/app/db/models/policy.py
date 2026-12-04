@@ -145,6 +145,9 @@ class SecurityPolicyDecision(Base):
     rejected_evidence: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     relevant_findings: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evaluation_source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="MANUAL", server_default="MANUAL"
+    )
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

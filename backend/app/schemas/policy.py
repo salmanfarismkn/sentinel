@@ -207,6 +207,7 @@ class PolicyDecisionResponse(APIModel):
     rejected_evidence: list[dict[str, Any]]
     relevant_findings: list[dict[str, Any]]
     evaluated_at: datetime
+    evaluation_source: str = "MANUAL"
 
 
 class PolicyDecisionListResponse(APIModel):

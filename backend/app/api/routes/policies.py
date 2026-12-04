@@ -108,6 +108,7 @@ def _decision_response(
         rejected_evidence=decision.rejected_evidence,
         relevant_findings=decision.relevant_findings,
         evaluated_at=decision.evaluated_at,
+        evaluation_source=decision.evaluation_source,
     )
 
 
@@ -602,6 +603,7 @@ def evaluate_scan_policy(
         rejected_evidence=result["rejected_evidence"],
         relevant_findings=result["relevant_findings"],
         evaluated_at=result["evaluated_at"],
+        evaluation_source="MANUAL",
         created_by_user_id=current_user.id,
     )
     db.add(decision)
