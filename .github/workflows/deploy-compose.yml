@@ -47,7 +47,8 @@ jobs:
           RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
           REPOSITORY: ${{ github.repository }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ${#RELEASE_TAG} -gt 128 ||
+                ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Unexpected release tag" >&2
             exit 1
           fi
@@ -65,25 +66,26 @@ jobs:
       - name: Verify release signatures and provenance
         env:
           RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
           API_DIGEST: ${{ steps.images.outputs.api_digest }}
           WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
           FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          image_base="ghcr.io/${GITHUB_REPOSITORY,,}"
-          signer="https://github.com/$GITHUB_REPOSITORY/.github/workflows/artifact-signing.yml@refs/tags/$RELEASE_TAG"
+          identity_pattern="$(python -c 'import os,re; repo=re.escape(os.environ["GITHUB_REPOSITORY"]); tag=re.escape(os.environ["RELEASE_TAG"]); print(r"^https://github\.com/"+repo+r"/\.github/workflows/(artifact-signing|release-artifacts)\.yml@refs/tags/"+tag+r"$")')"
           for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST"; do
             cosign verify \
-              --certificate-identity "$signer" \
+              --certificate-identity-regexp "$identity_pattern" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "$digest"
             gh attestation verify "oci://$digest" \
               --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/artifact-signing.yml" \
-              --source-ref "refs/tags/$RELEASE_TAG"
+              --source-ref "refs/tags/$RELEASE_TAG" \
+              --source-digest "$RELEASE_SHA"
           done
-          echo "Verified release artifacts from $image_base"
+          echo "Verified all release images and their provenance."
       - name: Deploy immutable images over SSH
         env:
           PRODUCTION_SSH_HOST: ${{ vars.PRODUCTION_SSH_HOST }}
@@ -121,7 +123,7 @@ jobs:
           printf '%s\n' "$PRODUCTION_SSH_PRIVATE_KEY" > "$key_file"
           printf '%s\n' "$PRODUCTION_SSH_KNOWN_HOSTS" > "$known_hosts_file"
           ssh-keygen -y -f "$key_file" >/dev/null
-          ssh_options=(-i "$key_file" -o BatchMode=yes -o StrictHostKeyChecking=yes
+          ssh_options=(-i "$key_file" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
             -o "UserKnownHostsFile=$known_hosts_file" -o ConnectTimeout=20)
           remote="$PRODUCTION_SSH_USER@$PRODUCTION_SSH_HOST"
 
@@ -140,7 +142,7 @@ jobs:
              export SENTINEL_FRONTEND_IMAGE='$FRONTEND_DIGEST'
              docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull
              docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml up -d --no-build --remove-orphans
-             for attempt in \$(seq 1 24); do
+             for attempt in \$(seq 1 60); do
                if docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T api python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)\"; then
                  docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all
                  exit 0

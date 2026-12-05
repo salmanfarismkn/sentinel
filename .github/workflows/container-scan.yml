@@ -32,24 +32,18 @@ jobs:
           docker save --output "$RUNNER_TEMP/sentinel-api.tar" sentinel-api:ci
           docker save --output "$RUNNER_TEMP/sentinel-worker.tar" sentinel-worker:ci
           docker save --output "$RUNNER_TEMP/sentinel-frontend.tar" sentinel-frontend:ci
-      - name: Scan API image with Trivy
+      - name: Scan all production images with Trivy
         run: |
           docker run --rm \
             --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
             sentinel-worker:scanner \
-            trivy image --input /scan/sentinel-api.tar --severity HIGH,CRITICAL \
-              --exit-code 1 --timeout 20m --no-progress
-      - name: Scan worker image with Trivy
-        run: |
-          docker run --rm \
-            --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
-            sentinel-worker:scanner \
-            trivy image --input /scan/sentinel-worker.tar --severity HIGH,CRITICAL \
-              --exit-code 1 --timeout 20m --no-progress
-      - name: Scan frontend image with Trivy
-        run: |
-          docker run --rm \
-            --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
-            sentinel-worker:scanner \
-            trivy image --input /scan/sentinel-frontend.tar --severity HIGH,CRITICAL \
-              --exit-code 1 --timeout 20m --no-progress
+            sh -ec '
+              result=0
+              trivy image --input /scan/sentinel-api.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-worker.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-frontend.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              exit "$result"
+            '

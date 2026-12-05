@@ -749,10 +749,14 @@ also reusable by the release workflow. Configure the backend, frontend,
 migration, Docker build, dependency scan, secret scan, and container scan jobs
 as required checks in branch protection or a ruleset. Select the corresponding
 check names from GitHub's required-status-check picker. A release tag must match
-`vMAJOR.MINOR.PATCH` (optional SemVer prerelease/build metadata is accepted).
+`vMAJOR.MINOR.PATCH` (optional SemVer prerelease suffix is accepted; build
+metadata is rejected because `+` is not valid in a Docker image tag).
 The release workflow runs every required gate against the tagged commit before
 publishing any image. A failed gate or signing/attestation step prevents the
 release workflow from succeeding, so the deployment workflow will not run.
+It also rejects tags whose commits are not reachable from `main` or `dev`;
+protect version tags (for example with a `v*` tag ruleset) so untrusted users
+cannot trigger a release from an arbitrary ref.
 
 Release images are pushed as `ghcr.io/<owner>/<repository>-api`,
 `-worker`, and `-frontend`, tagged with the release version. Their deployment
@@ -789,7 +793,12 @@ the application, configure outbound access to GHCR, and arrange TLS termination
 in front of `127.0.0.1:8080`. The workflow copies only the Compose files,
 verifies each release image before connecting, pulls and deploys exact digests,
 waits for API readiness, and logs out of GHCR on the host. Persistent volumes
-are not removed.
+are not removed. The SSH private key must be usable in non-interactive CI
+(unencrypted, or issued specifically for this deployment); protect it with
+environment approvals and rotate it regularly.
+The deployment uses `compose.release.yaml` to disable host-side builds and
+require digest-qualified image references; local production Compose instructions
+continue to build from the checked-out source.
 
 SSH deployment does not provide a GitHub OIDC exchange by itself. This target
 therefore uses a protected-environment SSH key; keep it dedicated to this
