@@ -32,6 +32,10 @@ jobs:
           docker save --output "$RUNNER_TEMP/sentinel-api.tar" sentinel-api:ci
           docker save --output "$RUNNER_TEMP/sentinel-worker.tar" sentinel-worker:ci
           docker save --output "$RUNNER_TEMP/sentinel-frontend.tar" sentinel-frontend:ci
+          chmod 0644 \
+            "$RUNNER_TEMP/sentinel-api.tar" \
+            "$RUNNER_TEMP/sentinel-worker.tar" \
+            "$RUNNER_TEMP/sentinel-frontend.tar"
       - name: Scan all production images with Trivy
         run: |
           docker run --rm \
