@@ -1,4 +1,4 @@
-FROM python:3.12.4-slim
+FROM python:3.12.16-slim-bookworm
 
 ARG TARGETARCH
 ARG SYFT_VERSION=1.57.2

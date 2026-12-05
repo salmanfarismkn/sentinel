@@ -449,6 +449,84 @@ docker compose down --volumes
 The credentials in `.env.example` are local-only examples. Do not use them in a
 shared or production deployment. Keep `.env` out of version control.
 
+## Production Docker deployment
+
+The production overlay keeps PostgreSQL and Redis on an internal network with
+no published ports. The frontend is served as static files by Nginx and proxies
+`/api/` and `/health/` to the API. Only the frontend is published, bound to
+`127.0.0.1:8080`; terminate TLS at a host or cloud ingress and forward the
+original `X-Forwarded-Proto` header. The API and dispatcher images do not
+contain scanner binaries. A separate `worker` build target contains the
+checksum-verified Syft, Grype, Gitleaks, and Trivy tools.
+
+### Required production environment
+
+Copy `.env.production.example` to `.env.production`, then replace every blank
+value before starting the deployment:
+
+| Variable | Purpose |
+| --- | --- |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | PostgreSQL initial account/database |
+| `REDIS_PASSWORD` | Redis authentication; use the same value in `SENTINEL_REDIS_URL` |
+| `SENTINEL_DATABASE_URL` | SQLAlchemy PostgreSQL URL; password must match `POSTGRES_PASSWORD` |
+| `SENTINEL_REDIS_URL` | Redis URL with password; password must match `REDIS_PASSWORD` |
+| `SENTINEL_JWT_SECRET_KEY` | Access-token signing key |
+| `SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY` | Fernet key for stored GitHub credentials |
+| `SENTINEL_GITHUB_WEBHOOK_SECRET` | Shared secret for GitHub webhook signature validation |
+| `SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY` | Fernet key, required only when using private-registry credentials |
+
+Use URL-safe random hex for the database and Redis passwords. For example, run
+`python -c "import secrets; print(secrets.token_hex(32))"` twice and use each
+value in its corresponding password and connection URL. Generate the JWT and
+Fernet keys with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Set the webhook secret to an independently generated random value and configure
+that exact value in the GitHub webhook settings. Keep `.env.production` out of
+version control and do not pass secrets as Docker build arguments. Optional
+scanner limits, timeouts, intelligence endpoints, and logging settings are
+listed in `.env.example` and defaulted in
+`backend/app/core/config.py`. Persistent PostgreSQL, Redis, SBOM, and Grype
+data use named Docker volumes. Back these volumes up using your
+organization's approved storage and recovery procedures.
+
+### Start, inspect, and stop production services
+
+From the repository root in PowerShell:
+
+```powershell
+docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml up --build -d
+docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml ps --all
+docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml logs api worker dispatcher migrate frontend
+```
+
+Compose runs Alembic migrations as a one-shot service before starting the API,
+worker, and dispatcher. Wait until PostgreSQL, Redis, API, worker, and frontend
+are healthy and `migrate` exits successfully. Check the API through the
+frontend proxy at `http://127.0.0.1:8080/health/ready`; `/health/live` is the
+liveness check. The worker health check observes its Redis heartbeat.
+
+Production containers use non-root users, read-only application filesystems,
+dropped Linux capabilities, `no-new-privileges`, health checks, bounded
+resources, and restart policies. The scanner worker has a no-exec temporary
+workspace and no Docker socket. PostgreSQL and Redis are not host-published.
+The app network still has outbound access for GitHub and vulnerability
+intelligence; enforce egress allowlists at the host or infrastructure layer.
+The Compose CPU and memory bounds are conservative starting values and should
+be sized and monitored for the deployment workload.
+
+Stop production services without deleting persistent data:
+
+```powershell
+docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml down
+```
+
+Do not use `down --volumes` for a deployment with data to preserve.
+
 ### Deterministic security policies
 
 Tenant owners and admins create and version policies. Policy definitions are

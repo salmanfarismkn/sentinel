@@ -1,0 +1,211 @@
+services:
+  postgres:
+    user: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env.production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env.production}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env.production}
+    ports: !reset []
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    networks:
+      - data
+
+  redis:
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}
+    command:
+      [
+        "sh",
+        "-ec",
+        "exec redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\"",
+      ]
+    ports: !reset []
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    networks:
+      - data
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: api
+    env_file: !override
+      - path: .env.production
+        required: true
+    environment:
+      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    networks:
+      - data
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: api
+    env_file: !override
+      - path: .env.production
+        required: true
+    environment:
+      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
+      SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:?Set SENTINEL_REDIS_URL in .env.production}
+      SENTINEL_JWT_SECRET_KEY: ${SENTINEL_JWT_SECRET_KEY:?Set SENTINEL_JWT_SECRET_KEY in .env.production}
+      SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY: ${SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY:?Set SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY in .env.production}
+      SENTINEL_GITHUB_WEBHOOK_SECRET: ${SENTINEL_GITHUB_WEBHOOK_SECRET:?Set SENTINEL_GITHUB_WEBHOOK_SECRET in .env.production}
+      SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--timeout-graceful-shutdown",
+        "30",
+      ]
+    ports: !reset []
+    volumes: !override
+      - sbom_artifacts:/var/lib/sentinel/artifacts:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    stop_grace_period: 45s
+    networks:
+      - app
+      - data
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: worker
+    env_file: !override
+      - path: .env.production
+        required: true
+    environment:
+      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
+      SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:?Set SENTINEL_REDIS_URL in .env.production}
+      SENTINEL_JWT_SECRET_KEY: ${SENTINEL_JWT_SECRET_KEY:?Set SENTINEL_JWT_SECRET_KEY in .env.production}
+      SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY: ${SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY:?Set SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY in .env.production}
+      SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
+      SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=2g,mode=1777
+    volumes: !override
+      - sbom_artifacts:/var/lib/sentinel/artifacts
+      - grype_cache:/var/lib/sentinel/grype-cache
+    stop_grace_period: 11m
+    networks:
+      - app
+      - data
+
+  dispatcher:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: api
+    env_file: !override
+      - path: .env.production
+        required: true
+    environment:
+      SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
+      SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:?Set SENTINEL_REDIS_URL in .env.production}
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    stop_grace_period: 30s
+    networks:
+      - app
+      - data
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      target: production
+    entrypoint: ["nginx"]
+    command: ["-g", "daemon off;"]
+    env_file: !reset []
+    ports: !override
+      - "127.0.0.1:8080:8080"
+    volumes: !reset []
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m,uid=101,gid=101,mode=0755
+    stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+networks:
+  app:
+    internal: false
+  data:
+    internal: true
+
+volumes:
