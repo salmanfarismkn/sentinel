@@ -683,6 +683,93 @@ vulnerability database is cached only in its dedicated worker volume; the
 normalized results and original scanner output are associated with the
 immutable SBOM and scan job.
 
+## Bounded performance and reliability smoke test
+
+`backend/scripts/performance_smoke.py` measures concurrent scan-job API
+submissions and concurrent duplicate creation against an empty, local
+PostgreSQL database; transactional outbox dispatch through local
+Redis/Dramatiq; duplicate message delivery; worker throughput with a
+configurable synthetic no-op stage; simultaneous policy evaluations; database pool limits;
+Redis dispatch failure recovery; expired worker-lease recovery; Syft SBOM
+generation from a generated npm lockfile; SBOM and Grype-output normalization;
+risk scoring; policy evaluation; database count-query latency; process CPU and
+memory; and traced Python allocations during a separate SBOM parse. It does
+not clone repositories, execute fixture content, persist fabricated findings,
+or call external intelligence services. The Syft container has no network and
+receives only a read-only mount of the generated lockfile fixture.
+
+Use fresh, disposable local PostgreSQL and Redis containers rather than the
+Compose development database or its volumes. From PowerShell at the repository
+root:
+
+```powershell
+$runId = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+$postgresName = "sentinel-perf-postgres-$runId"
+$redisName = "sentinel-perf-redis-$runId"
+$env:SENTINEL_PERF_POSTGRES_PASSWORD = [Guid]::NewGuid().ToString("N")
+
+$locationChanged = $false
+try {
+  docker run -d --rm --name $postgresName `
+    -e POSTGRES_DB=sentinel_perf `
+    -e POSTGRES_USER=sentinel_perf `
+    -e "POSTGRES_PASSWORD=$env:SENTINEL_PERF_POSTGRES_PASSWORD" `
+    -p 127.0.0.1::5432 --memory=1g --cpus=1 `
+    postgres:16.8-alpine
+  if ($LASTEXITCODE -ne 0) { throw "Disposable PostgreSQL failed to start" }
+  docker run -d --rm --name $redisName `
+    -p 127.0.0.1::6379 --memory=256m --cpus=0.5 `
+    redis:7.4.2-alpine
+  if ($LASTEXITCODE -ne 0) { throw "Disposable Redis failed to start" }
+
+  $postgresReady = $false
+  for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    docker exec $postgresName pg_isready -U sentinel_perf -d sentinel_perf
+    if ($LASTEXITCODE -eq 0) { $postgresReady = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $postgresReady) { throw "Disposable PostgreSQL did not become ready" }
+  docker exec $redisName redis-cli ping
+  if ($LASTEXITCODE -ne 0) { throw "Disposable Redis did not become ready" }
+
+  $postgresPort = (docker port $postgresName 5432/tcp).Trim().Split(":")[-1]
+  $redisPort = (docker port $redisName 6379/tcp).Trim().Split(":")[-1]
+  $env:SENTINEL_PERF_DATABASE_URL = "postgresql+psycopg://sentinel_perf:$($env:SENTINEL_PERF_POSTGRES_PASSWORD)@127.0.0.1:$postgresPort/sentinel_perf"
+  $env:SENTINEL_PERF_REDIS_URL = "redis://127.0.0.1:$redisPort/0"
+
+  Push-Location backend
+  $locationChanged = $true
+  python scripts\performance_smoke.py `
+    --database-url $env:SENTINEL_PERF_DATABASE_URL `
+    --redis-url $env:SENTINEL_PERF_REDIS_URL `
+    --repositories 2 --jobs-per-repository 2 `
+    --components 500 --vulnerabilities 1000 `
+    --concurrency 4 --policy-concurrency 4 `
+    --worker-count 2 --stage-delay-ms 10
+}
+finally {
+  if ($locationChanged) { Pop-Location }
+  foreach ($containerName in @($postgresName, $redisName)) {
+    $container = docker ps -aq --filter "name=^$containerName$"
+    if ($container) { docker stop $containerName | Out-Null }
+  }
+  Remove-Item Env:\SENTINEL_PERF_POSTGRES_PASSWORD, Env:\SENTINEL_PERF_DATABASE_URL, Env:\SENTINEL_PERF_REDIS_URL -ErrorAction SilentlyContinue
+}
+```
+
+The script refuses non-loopback endpoints, any PostgreSQL database not named
+`sentinel_perf`, and databases that already contain tables. It creates and
+drops only its tables. CLI options tune repositories, components, synthetic
+vulnerabilities, concurrent submissions and policy evaluations, worker
+threads, and stage delay; the script enforces upper bounds. The output is JSON and labels in-process API
+latency, container startup time, synthetic worker timing, fixture-based
+Grype-result normalization, and Python-process resource measurements
+separately. Scanner, container, checkout, and host-network costs not listed as
+measured must not be inferred from this smoke test. Run the focused failure and
+recovery tests with `python -m pytest tests\test_scan_jobs.py
+tests\test_scanner_adapters.py tests\test_security_intelligence.py
+tests\test_policies.py`.
+
 For local backend execution, set `SENTINEL_DATABASE_URL`, `SENTINEL_REDIS_URL`,
 and `SENTINEL_JWT_SECRET_KEY` to values reachable/configured from the host (for
 example, `localhost` if PostgreSQL and Redis are port-forwarded). Then run:
