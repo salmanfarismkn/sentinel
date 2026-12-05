@@ -462,7 +462,8 @@ checksum-verified Syft, Grype, Gitleaks, and Trivy tools.
 ### Required production environment
 
 Copy `.env.production.example` to `.env.production`, then replace every blank
-value before starting the deployment:
+required value before starting the deployment. The registry encryption key may
+remain blank only if private-registry credentials will not be used:
 
 | Variable | Purpose |
 | --- | --- |
@@ -725,6 +726,109 @@ python examples\github-actions\sentinel_gate.py
 The local example uses the same bounded submission, polling, and decision APIs
 as the GitHub workflow. Delete the local environment variables when finished;
 never place the token in source control or command history.
+
+### GitHub Actions CI, release, and deployment
+
+The repository workflows are split by responsibility:
+
+| Workflow | Purpose |
+| --- | --- |
+| `backend-tests.yml` | Install pinned backend dependencies and run the backend test suite |
+| `frontend-tests.yml` | Run frontend linting and the TypeScript production build |
+| `migration-validation.yml` | Apply all Alembic migrations to PostgreSQL and check model drift |
+| `docker-build.yml` | Build the production API, worker, and frontend image targets |
+| `dependency-scan.yml` | Scan dependency manifests and lockfiles with the pinned worker's Trivy CLI |
+| `secret-scan.yml` | Scan complete Git history with Gitleaks using redacted output |
+| `container-scan.yml` | Scan exported production image archives with Trivy; no Docker socket is mounted into the scanner |
+| `release-artifacts.yml` | Re-run all mandatory gates on a version tag, publish images to GHCR, and generate CycloneDX SBOM files |
+| `artifact-signing.yml` | Keylessly Cosign-sign images and publish GitHub provenance and SBOM attestations |
+| `deploy-compose.yml` | Verify a successful release's signatures and attestations, then deploy immutable digests over SSH |
+
+The CI workflows run on pull requests and pushes to `main` and `dev`; they are
+also reusable by the release workflow. Configure the backend, frontend,
+migration, Docker build, dependency scan, secret scan, and container scan jobs
+as required checks in branch protection or a ruleset. Select the corresponding
+check names from GitHub's required-status-check picker. A release tag must match
+`vMAJOR.MINOR.PATCH` (optional SemVer prerelease/build metadata is accepted).
+The release workflow runs every required gate against the tagged commit before
+publishing any image. A failed gate or signing/attestation step prevents the
+release workflow from succeeding, so the deployment workflow will not run.
+
+Release images are pushed as `ghcr.io/<owner>/<repository>-api`,
+`-worker`, and `-frontend`, tagged with the release version. Their deployment
+references use registry digests, not mutable tags. The release job also
+uploads CycloneDX JSON SBOMs as a `release-sboms` workflow artifact with a
+90-day retention period. The image-build workflow embeds a BuildKit SBOM
+attestation; the signing workflow separately attaches GitHub SLSA provenance,
+CycloneDX SBOM attestations, and keyless Cosign signatures to each image digest.
+
+#### Production Compose-over-SSH setup
+
+The deployment workflow runs only after a successful `Sentinel release
+artifacts` workflow and targets the protected GitHub Environment named
+`production`. Configure required reviewers on that environment if deployment
+approval is required. Add these environment-level variables:
+
+| Name | Value |
+| --- | --- |
+| `PRODUCTION_SSH_HOST` | DNS name or IP address of the production Compose host |
+| `PRODUCTION_SSH_USER` | Dedicated deployment account |
+| `PRODUCTION_DEPLOY_DIR` | Absolute deployment directory, for example `/opt/sentinel` |
+
+Add these environment-level secrets:
+
+| Name | Value |
+| --- | --- |
+| `PRODUCTION_SSH_PRIVATE_KEY` | Private key for the dedicated deployment account |
+| `PRODUCTION_SSH_KNOWN_HOSTS` | Pre-verified SSH host key entry; do not generate trust with `ssh-keyscan` during deployment |
+
+Provision `.env.production` on the host before the first deployment; the
+workflow deliberately does not copy or print it. Install Docker Engine and the
+Compose plugin, grant the deployment account only the access needed to deploy
+the application, configure outbound access to GHCR, and arrange TLS termination
+in front of `127.0.0.1:8080`. The workflow copies only the Compose files,
+verifies each release image before connecting, pulls and deploys exact digests,
+waits for API readiness, and logs out of GHCR on the host. Persistent volumes
+are not removed.
+
+SSH deployment does not provide a GitHub OIDC exchange by itself. This target
+therefore uses a protected-environment SSH key; keep it dedicated to this
+deployment and rotate it. OIDC is used for artifact signing and attestations,
+not for SSH authentication. Registry access uses the short-lived
+`GITHUB_TOKEN`; grant the repository's Actions workflow access to the GHCR
+packages. Do not expose production environment secrets to pull-request jobs.
+
+Artifact-attestation availability depends on GitHub's plan and repository
+visibility. Public repositories publish attestations through Sigstore's public
+instance and transparency log. Private repositories use GitHub's Sigstore
+instance and do not publish attestations to the public transparency log.
+Confirm that attestations and package permissions are enabled for the
+repository or organization before releasing; if required signing or verification
+is unavailable, release/deployment fails closed. These workflows do not require
+GitHub Advanced Security for their Trivy or Gitleaks scans.
+
+For local checks equivalent to the main CI jobs, run:
+
+```powershell
+Push-Location backend
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+Pop-Location
+
+Push-Location frontend
+npm ci
+npm run lint
+npm run build
+Pop-Location
+
+docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
+docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
+```
+
+GitHub-hosted workflow execution requires pushing the workflow files to the
+repository. Locally, use `actionlint` to validate workflow syntax and the
+commands above to run the corresponding build and test jobs.
 
 ## Run backend checks outside Docker
 

@@ -1,0 +1,25 @@
+services:
+  migrate:
+    image: ${SENTINEL_API_IMAGE:?Set SENTINEL_API_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
+  api:
+    image: ${SENTINEL_API_IMAGE:?Set SENTINEL_API_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
+  dispatcher:
+    image: ${SENTINEL_API_IMAGE:?Set SENTINEL_API_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
+  worker:
+    image: ${SENTINEL_WORKER_IMAGE:?Set SENTINEL_WORKER_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
+  frontend:
+    image: ${SENTINEL_FRONTEND_IMAGE:?Set SENTINEL_FRONTEND_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always

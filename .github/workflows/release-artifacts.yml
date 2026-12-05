@@ -1,0 +1,196 @@
+name: Sentinel release artifacts
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate release tag and image names
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      api_image: ${{ steps.release.outputs.api_image }}
+      worker_image: ${{ steps.release.outputs.worker_image }}
+      frontend_image: ${{ steps.release.outputs.frontend_image }}
+    steps:
+      - name: Validate tag and derive image names
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tag must be a semantic version such as v1.2.3" >&2
+            exit 1
+          fi
+          image_base="ghcr.io/${REPOSITORY,,}"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "api_image=${image_base}-api" >> "$GITHUB_OUTPUT"
+          echo "worker_image=${image_base}-worker" >> "$GITHUB_OUTPUT"
+          echo "frontend_image=${image_base}-frontend" >> "$GITHUB_OUTPUT"
+
+  backend:
+    name: Backend tests
+    needs: prepare
+    uses: ./.github/workflows/backend-tests.yml
+
+  frontend:
+    name: Frontend tests
+    needs: prepare
+    uses: ./.github/workflows/frontend-tests.yml
+
+  migrations:
+    name: Database migrations
+    needs: prepare
+    uses: ./.github/workflows/migration-validation.yml
+
+  docker-build:
+    name: Docker image build
+    needs: prepare
+    uses: ./.github/workflows/docker-build.yml
+
+  dependencies:
+    name: Dependency vulnerability scan
+    needs: prepare
+    uses: ./.github/workflows/dependency-scan.yml
+
+  secrets:
+    name: Secret detection
+    needs: prepare
+    uses: ./.github/workflows/secret-scan.yml
+
+  containers:
+    name: Container image scan
+    needs: prepare
+    uses: ./.github/workflows/container-scan.yml
+
+  publish:
+    name: Build release images and SBOMs
+    needs:
+      - prepare
+      - backend
+      - frontend
+      - migrations
+      - docker-build
+      - dependencies
+      - secrets
+      - containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api_image: ${{ needs.prepare.outputs.api_image }}
+      api_digest: ${{ steps.api.outputs.digest }}
+      worker_image: ${{ needs.prepare.outputs.worker_image }}
+      worker_digest: ${{ steps.worker.outputs.digest }}
+      frontend_image: ${{ needs.prepare.outputs.frontend_image }}
+      frontend_digest: ${{ steps.frontend.outputs.digest }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish API image
+        id: api
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.backend
+          target: api
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.api_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish worker image
+        id: worker
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.backend
+          target: worker
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.worker_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish frontend image
+        id: frontend
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.frontend
+          target: production
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.frontend_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Generate API CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.api_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/api.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate worker CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.worker_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/worker.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate frontend CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.frontend_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/frontend.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Upload release SBOMs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms/*.cdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+  signing:
+    name: Artifact signing and provenance
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write
+    uses: ./.github/workflows/artifact-signing.yml
+    with:
+      api_image: ${{ needs.publish.outputs.api_image }}
+      api_digest: ${{ needs.publish.outputs.api_digest }}
+      worker_image: ${{ needs.publish.outputs.worker_image }}
+      worker_digest: ${{ needs.publish.outputs.worker_digest }}
+      frontend_image: ${{ needs.publish.outputs.frontend_image }}
+      frontend_digest: ${{ needs.publish.outputs.frontend_digest }}

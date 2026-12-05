@@ -1,0 +1,96 @@
+name: Sentinel artifact signing and provenance
+
+on:
+  workflow_call:
+    inputs:
+      api_image:
+        required: true
+        type: string
+      api_digest:
+        required: true
+        type: string
+      worker_image:
+        required: true
+        type: string
+      worker_digest:
+        required: true
+        type: string
+      frontend_image:
+        required: true
+        type: string
+      frontend_digest:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+  packages: write
+
+jobs:
+  sign-and-attest:
+    name: Sign release images and attest provenance/SBOMs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download generated SBOMs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Sign API image
+        env:
+          IMAGE: ${{ inputs.api_image }}@${{ inputs.api_digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Sign worker image
+        env:
+          IMAGE: ${{ inputs.worker_image }}@${{ inputs.worker_digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Sign frontend image
+        env:
+          IMAGE: ${{ inputs.frontend_image }}@${{ inputs.frontend_digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Attest API build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.api_image }}
+          subject-digest: ${{ inputs.api_digest }}
+          push-to-registry: true
+      - name: Attest worker build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.worker_image }}
+          subject-digest: ${{ inputs.worker_digest }}
+          push-to-registry: true
+      - name: Attest frontend build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.frontend_image }}
+          subject-digest: ${{ inputs.frontend_digest }}
+          push-to-registry: true
+      - name: Attest API SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.api_image }}
+          subject-digest: ${{ inputs.api_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/api.cdx.json
+          push-to-registry: true
+      - name: Attest worker SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.worker_image }}
+          subject-digest: ${{ inputs.worker_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/worker.cdx.json
+          push-to-registry: true
+      - name: Attest frontend SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.frontend_image }}
+          subject-digest: ${{ inputs.frontend_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/frontend.cdx.json
+          push-to-registry: true

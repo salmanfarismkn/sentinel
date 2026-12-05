@@ -1,0 +1,28 @@
+name: Sentinel Docker image build
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Build production image targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build API image
+        run: docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
+      - name: Build worker image
+        run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+      - name: Build frontend image
+        run: docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .

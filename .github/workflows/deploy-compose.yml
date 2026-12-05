@@ -1,0 +1,152 @@
+name: Sentinel production deployment
+
+on:
+  workflow_run:
+    workflows: ["Sentinel release artifacts"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sentinel-production-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Verify and deploy production images
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - name: Check out the successful release commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve release image digests
+        id: images
+        env:
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Unexpected release tag" >&2
+            exit 1
+          fi
+          image_base="ghcr.io/${REPOSITORY,,}"
+          for component in api worker frontend; do
+            image="${image_base}-${component}"
+            docker pull "$image:$RELEASE_TAG"
+            digest="$(docker image inspect --format='{{index .RepoDigests 0}}' "$image:$RELEASE_TAG")"
+            if [[ ! "$digest" =~ ^${image}@sha256:[0-9a-f]{64}$ ]]; then
+              echo "Registry did not return an immutable digest for $component" >&2
+              exit 1
+            fi
+            echo "${component}_digest=$digest" >> "$GITHUB_OUTPUT"
+          done
+      - name: Verify release signatures and provenance
+        env:
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
+          API_DIGEST: ${{ steps.images.outputs.api_digest }}
+          WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
+          FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image_base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          signer="https://github.com/$GITHUB_REPOSITORY/.github/workflows/artifact-signing.yml@refs/tags/$RELEASE_TAG"
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST"; do
+            cosign verify \
+              --certificate-identity "$signer" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$digest"
+            gh attestation verify "oci://$digest" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/artifact-signing.yml" \
+              --source-ref "refs/tags/$RELEASE_TAG"
+          done
+          echo "Verified release artifacts from $image_base"
+      - name: Deploy immutable images over SSH
+        env:
+          PRODUCTION_SSH_HOST: ${{ vars.PRODUCTION_SSH_HOST }}
+          PRODUCTION_SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
+          PRODUCTION_DEPLOY_DIR: ${{ vars.PRODUCTION_DEPLOY_DIR }}
+          PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          API_DIGEST: ${{ steps.images.outputs.api_digest }}
+          WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
+          FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PRODUCTION_SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ||
+                ! "$PRODUCTION_SSH_USER" =~ ^[A-Za-z0-9_.-]+$ ||
+                ! "$PRODUCTION_DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ ||
+                "$PRODUCTION_DEPLOY_DIR" == *".."* ||
+                -z "$PRODUCTION_SSH_PRIVATE_KEY" ||
+                -z "$PRODUCTION_SSH_KNOWN_HOSTS" ]]; then
+            echo "Configure the production SSH host, user, absolute deploy directory, key, and pinned known-hosts in the production environment" >&2
+            exit 1
+          fi
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST"; do
+            if [[ ! "$digest" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "Refusing to deploy an invalid image digest" >&2
+              exit 1
+            fi
+          done
+
+          key_file="$(mktemp)"
+          known_hosts_file="$(mktemp)"
+          trap 'rm -f "$key_file" "$known_hosts_file"' EXIT
+          chmod 600 "$key_file" "$known_hosts_file"
+          printf '%s\n' "$PRODUCTION_SSH_PRIVATE_KEY" > "$key_file"
+          printf '%s\n' "$PRODUCTION_SSH_KNOWN_HOSTS" > "$known_hosts_file"
+          ssh-keygen -y -f "$key_file" >/dev/null
+          ssh_options=(-i "$key_file" -o BatchMode=yes -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$known_hosts_file" -o ConnectTimeout=20)
+          remote="$PRODUCTION_SSH_USER@$PRODUCTION_SSH_HOST"
+
+          ssh "${ssh_options[@]}" "$remote" "install -d -m 0750 -- '$PRODUCTION_DEPLOY_DIR'"
+          scp "${ssh_options[@]}" compose.yaml compose.production.yaml compose.release.yaml \
+            "$remote:$PRODUCTION_DEPLOY_DIR/"
+
+          printf '%s' "$GHCR_TOKEN" | ssh "${ssh_options[@]}" "$remote" \
+            "docker login ghcr.io --username '$GHCR_USER' --password-stdin"
+          ssh "${ssh_options[@]}" "$remote" \
+            "set -eu
+             trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+             cd '$PRODUCTION_DEPLOY_DIR'
+             export SENTINEL_API_IMAGE='$API_DIGEST'
+             export SENTINEL_WORKER_IMAGE='$WORKER_DIGEST'
+             export SENTINEL_FRONTEND_IMAGE='$FRONTEND_DIGEST'
+             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull
+             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml up -d --no-build --remove-orphans
+             for attempt in \$(seq 1 24); do
+               if docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T api python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)\"; then
+                 docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all
+                 exit 0
+               fi
+               sleep 5
+             done
+             echo 'Sentinel API readiness check timed out' >&2
+             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all >&2
+             exit 1"

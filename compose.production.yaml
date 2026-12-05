@@ -22,11 +22,14 @@ services:
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env.production}
     command:
-      [
-        "sh",
-        "-ec",
-        "exec redis-server --appendonly yes --requirepass \"$${REDIS_PASSWORD}\"",
-      ]
+      - sh
+      - -ec
+      - |
+        test "$${#REDIS_PASSWORD}" -eq 64 || { echo "REDIS_PASSWORD must be 64 hexadecimal characters" >&2; exit 1; }
+        case "$$REDIS_PASSWORD" in *[!0123456789abcdefABCDEF]*) echo "REDIS_PASSWORD must be hexadecimal" >&2; exit 1 ;; esac
+        printf 'user default on >%s ~* &* +@all\n' "$$REDIS_PASSWORD" > /tmp/redis.acl
+        chmod 600 /tmp/redis.acl
+        exec redis-server --appendonly yes --aclfile /tmp/redis.acl
     ports: !reset []
     healthcheck:
       test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping"]
@@ -34,6 +37,7 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+    read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -41,6 +45,8 @@ services:
     mem_limit: 512m
     cpus: 1.0
     pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
     networks:
       - data
 

@@ -1,0 +1,55 @@
+name: Sentinel container image scan
+
+on:
+  pull_request:
+    branches: [main, dev]
+  push:
+    branches: [main, dev]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  containers:
+    name: Scan production container images
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build trusted scanner image
+        run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:scanner .
+      - name: Build production images
+        run: |
+          docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
+          docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+          docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
+      - name: Export image archives
+        run: |
+          docker save --output "$RUNNER_TEMP/sentinel-api.tar" sentinel-api:ci
+          docker save --output "$RUNNER_TEMP/sentinel-worker.tar" sentinel-worker:ci
+          docker save --output "$RUNNER_TEMP/sentinel-frontend.tar" sentinel-frontend:ci
+      - name: Scan API image with Trivy
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
+            sentinel-worker:scanner \
+            trivy image --input /scan/sentinel-api.tar --severity HIGH,CRITICAL \
+              --exit-code 1 --timeout 20m --no-progress
+      - name: Scan worker image with Trivy
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
+            sentinel-worker:scanner \
+            trivy image --input /scan/sentinel-worker.tar --severity HIGH,CRITICAL \
+              --exit-code 1 --timeout 20m --no-progress
+      - name: Scan frontend image with Trivy
+        run: |
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
+            sentinel-worker:scanner \
+            trivy image --input /scan/sentinel-frontend.tar --severity HIGH,CRITICAL \
+              --exit-code 1 --timeout 20m --no-progress
