@@ -1,4 +1,26 @@
-ARG PYTHON_IMAGE=python:3.12.16-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
+ARG GITLEAKS_VERSION=8.30.1
+
+FROM golang:1.27.4-trixie AS gitleaks-build
+
+ARG GITLEAKS_VERSION
+ARG GITLEAKS_COMMIT=83d9cd684c87d95d656c1458ef04895a7f1cbd8e
+
+RUN git init /src \
+    && git -C /src remote add origin https://github.com/gitleaks/gitleaks.git \
+    && git -C /src fetch --depth 1 origin "${GITLEAKS_COMMIT}" \
+    && git -C /src checkout --detach FETCH_HEAD
+
+WORKDIR /src
+
+RUN go get golang.org/x/crypto@v0.60.0 \
+    && go get golang.org/x/text@v0.44.0 \
+    && go get github.com/klauspost/compress@v1.18.7 \
+    && go mod tidy \
+    && mkdir -p /out \
+    && go build -trimpath \
+        -ldflags "-X=github.com/zricethezav/gitleaks/v8/version.Version=v${GITLEAKS_VERSION}" \
+        -o /out/gitleaks .
 
 FROM ${PYTHON_IMAGE} AS application
 
@@ -9,6 +31,10 @@ WORKDIR /app
 
 COPY backend/requirements.txt ./requirements.txt
 RUN python -m pip install --no-cache-dir -r requirements.txt
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY backend/ ./
 
@@ -34,9 +60,6 @@ ARG SYFT_SHA256_ARM64=8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963
 ARG GRYPE_VERSION=0.122.1
 ARG GRYPE_SHA256_AMD64=f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
 ARG GRYPE_SHA256_ARM64=819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da
-ARG GITLEAKS_VERSION=8.30.1
-ARG GITLEAKS_SHA256_AMD64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
-ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
 ARG TRIVY_VERSION=0.77.0
 ARG TRIVY_SHA256_AMD64=c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
 ARG TRIVY_SHA256_ARM64=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
@@ -44,6 +67,7 @@ ARG TRIVY_SHA256_ARM64=fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc
 USER root
 
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
@@ -57,10 +81,9 @@ RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; checksums={
     && rm /tmp/grype.tar.gz \
     && grype version
 
-RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; architectures={'amd64':'x64','arm64':'arm64'}; checksums={'amd64':'${GITLEAKS_SHA256_AMD64}','arm64':'${GITLEAKS_SHA256_ARM64}'}; assert arch in architectures, 'Unsupported Gitleaks architecture'; filename=f'gitleaks_${GITLEAKS_VERSION}_linux_{architectures[arch]}.tar.gz'; data=urllib.request.urlopen(f'https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/{filename}', timeout=60).read(); assert hashlib.sha256(data).hexdigest() == checksums[arch], 'Gitleaks archive checksum mismatch'; open('/tmp/gitleaks.tar.gz','wb').write(data)" \
-    && tar --no-same-owner -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks \
-    && rm /tmp/gitleaks.tar.gz \
-    && gitleaks version
+COPY --from=gitleaks-build /out/gitleaks /usr/local/bin/gitleaks
+
+RUN gitleaks version
 
 RUN python -c "import hashlib, urllib.request; arch='${TARGETARCH}'; architectures={'amd64':'64bit','arm64':'ARM64'}; checksums={'amd64':'${TRIVY_SHA256_AMD64}','arm64':'${TRIVY_SHA256_ARM64}'}; assert arch in architectures, 'Unsupported Trivy architecture'; filename=f'trivy_${TRIVY_VERSION}_Linux-{architectures[arch]}.tar.gz'; data=urllib.request.urlopen(f'https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/{filename}', timeout=60).read(); assert hashlib.sha256(data).hexdigest() == checksums[arch], 'Trivy archive checksum mismatch'; open('/tmp/trivy.tar.gz','wb').write(data)" \
     && tar --no-same-owner -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy \
