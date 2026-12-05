@@ -37,6 +37,22 @@ class Settings(BaseSettings):
     grype_executable: str = "grype"
     gitleaks_executable: str = "gitleaks"
     trivy_executable: str = "trivy"
+    container_registry_allowed_hosts: set[str] = Field(
+        default_factory=lambda: {
+            "docker.io",
+            "gcr.io",
+            "ghcr.io",
+            "index.docker.io",
+            "mcr.microsoft.com",
+            "nvcr.io",
+            "public.ecr.aws",
+            "quay.io",
+            "registry-1.docker.io",
+            "registry.gitlab.com",
+            "registry.k8s.io",
+            "us-docker.pkg.dev",
+        }
+    )
     grype_db_cache_dir: str | None = None
     registry_credentials_encryption_key: SecretStr | None = None
     scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)

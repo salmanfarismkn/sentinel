@@ -1,5 +1,6 @@
 import base64
 import json
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ from app.scanners.adapters.trivy import (
     TrivyAdapter,
     TrivyExecutionError,
     TrivyImageTooLarge,
+    TrivyInvalidImage,
     TrivyOutputTooLarge,
     TrivyTimeout,
 )
@@ -202,6 +204,17 @@ def _factory(database_engine):
     return sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
 
 
+def _patch_registry_resolution(monkeypatch, *addresses: str) -> None:
+    records = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 443))
+        for address in addresses
+    ]
+    monkeypatch.setattr(
+        "app.scanners.adapters.trivy.socket.getaddrinfo",
+        lambda *_args, **_kwargs: records,
+    )
+
+
 class FakeTrivyAdapter:
     def __init__(self, content: bytes | None = None, error: Exception | None = None):
         self.content = content
@@ -295,7 +308,9 @@ def test_trivy_rejects_malformed_or_ambiguous_output(content: bytes) -> None:
 
 def test_trivy_adapter_uses_remote_mode_and_private_registry_auth(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    _patch_registry_resolution(monkeypatch, "8.8.8.8")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     calls: list[list[str]] = []
@@ -308,7 +323,7 @@ def test_trivy_adapter_uses_remote_mode_and_private_registry_auth(
         assert kwargs["size_limited_path"] == workspace
         docker_config = Path(kwargs["env"]["DOCKER_CONFIG"]) / "config.json"
         registry_config = json.loads(docker_config.read_text(encoding="utf-8"))
-        auth = registry_config["auths"]["registry.test"]["auth"]
+        auth = registry_config["auths"]["ghcr.io"]["auth"]
         decoded = base64.b64decode(auth).decode("utf-8")
         assert decoded == "synthetic-user:" + REGISTRY_PASSWORD
         assert REGISTRY_PASSWORD not in str(kwargs["env"])
@@ -321,7 +336,7 @@ def test_trivy_adapter_uses_remote_mode_and_private_registry_auth(
         max_image_size_bytes=500_000,
         process_runner=runner,
     ).scan(
-        image_reference=f"registry.test/team/service@{DIGEST}",
+        image_reference=f"ghcr.io/team/service@{DIGEST}",
         workspace=workspace,
         username="synthetic-user",
         password=REGISTRY_PASSWORD,
@@ -333,7 +348,7 @@ def test_trivy_adapter_uses_remote_mode_and_private_registry_auth(
     assert calls[0][calls[0].index("--image-src") + 1] == "remote"
     assert "--scanners" in calls[0]
     assert "vuln,misconfig" in calls[0]
-    assert calls[0][-1] == f"registry.test/team/service@{DIGEST}"
+    assert calls[0][-1] == f"ghcr.io/team/service@{DIGEST}"
     assert not (workspace / "trivy-report.json").exists()
     assert not list(workspace.glob("registry-auth-*"))
 
@@ -349,7 +364,9 @@ def test_trivy_adapter_maps_timeout_and_registry_errors(
     tmp_path: Path,
     error: Exception,
     expected: type[Exception],
+    monkeypatch,
 ) -> None:
+    _patch_registry_resolution(monkeypatch, "8.8.8.8")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
@@ -358,12 +375,16 @@ def test_trivy_adapter_maps_timeout_and_registry_errors(
 
     with pytest.raises(expected):
         TrivyAdapter(process_runner=runner).scan(
-            image_reference=f"registry.test/team/service@{DIGEST}",
+            image_reference=f"ghcr.io/team/service@{DIGEST}",
             workspace=workspace,
         )
 
 
-def test_trivy_adapter_rejects_oversized_report_and_cleans_it(tmp_path: Path) -> None:
+def test_trivy_adapter_rejects_oversized_report_and_cleans_it(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _patch_registry_resolution(monkeypatch, "8.8.8.8")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
@@ -372,13 +393,17 @@ def test_trivy_adapter_rejects_oversized_report_and_cleans_it(tmp_path: Path) ->
 
     with pytest.raises(TrivyOutputTooLarge):
         TrivyAdapter(max_output_bytes=10, process_runner=runner).scan(
-            image_reference=f"registry.test/team/service@{DIGEST}",
+            image_reference=f"ghcr.io/team/service@{DIGEST}",
             workspace=workspace,
         )
     assert not (workspace / "trivy-report.json").exists()
 
 
-def test_trivy_adapter_enforces_image_workspace_size_limit(tmp_path: Path) -> None:
+def test_trivy_adapter_enforces_image_workspace_size_limit(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _patch_registry_resolution(monkeypatch, "8.8.8.8")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
 
@@ -394,6 +419,88 @@ def test_trivy_adapter_enforces_image_workspace_size_limit(tmp_path: Path) -> No
             image_reference=f"alpine:3.20@{DIGEST}",
             workspace=workspace,
         )
+
+
+@pytest.mark.parametrize(
+    "image_reference",
+    [
+        "127.0.0.1:5000/acme/widget:latest",
+        "10.0.0.8:5000/acme/widget:latest",
+        "169.254.169.254:5000/acme/widget:latest",
+    ],
+)
+def test_trivy_adapter_rejects_non_public_registry_ip_before_execution(
+    tmp_path: Path,
+    image_reference: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    calls = []
+
+    def runner(*_args, **_kwargs) -> None:
+        calls.append(True)
+
+    with pytest.raises(TrivyInvalidImage):
+        TrivyAdapter(process_runner=runner).scan(
+            image_reference=image_reference,
+            workspace=workspace,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "resolved_addresses",
+    [
+        ("10.0.0.8",),
+        ("8.8.8.8", "192.168.1.10"),
+        (),
+    ],
+)
+def test_trivy_adapter_rejects_dns_names_resolving_to_non_public_addresses(
+    tmp_path: Path,
+    monkeypatch,
+    resolved_addresses: tuple[str, ...],
+) -> None:
+    _patch_registry_resolution(monkeypatch, *resolved_addresses)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    calls = []
+
+    def runner(*_args, **_kwargs) -> None:
+        calls.append(True)
+
+    with pytest.raises(TrivyInvalidImage):
+        TrivyAdapter(process_runner=runner).scan(
+            image_reference="ghcr.io/acme/widget:latest",
+            workspace=workspace,
+        )
+    assert calls == []
+
+
+def test_trivy_adapter_rejects_unapproved_registry_host_before_dns_or_execution(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    def unexpected_resolution(*_args, **_kwargs):
+        raise AssertionError("unapproved hosts must be rejected before DNS resolution")
+
+    monkeypatch.setattr(
+        "app.scanners.adapters.trivy.socket.getaddrinfo",
+        unexpected_resolution,
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    calls = []
+
+    def runner(*_args, **_kwargs) -> None:
+        calls.append(True)
+
+    with pytest.raises(TrivyInvalidImage):
+        TrivyAdapter(process_runner=runner).scan(
+            image_reference="unapproved.example/acme/widget:latest",
+            workspace=workspace,
+        )
+    assert calls == []
 
 
 def test_container_image_registration_queue_scan_and_scan_history(

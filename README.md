@@ -333,6 +333,16 @@ mode-restricted, temporary Docker credential config for the worker process and
 removed with the scan workspace. The key is required only when registering
 credentials; generate a Fernet key with the command in `.env.example`.
 Credential values are never returned by APIs or included in command arguments.
+Before invoking Trivy, the worker resolves the registry hostname and rejects
+the scan if it has no addresses or any address is non-global (for example,
+loopback, private, or link-local). This is a preflight guard, not a substitute
+for deployment-level egress controls: restrict worker egress as well, including
+redirect destinations, to prevent DNS changes or redirects from reaching
+internal services. Only operator-approved registry hosts are accepted; common
+public registries are included by default. Add custom hosts through the
+`SENTINEL_CONTAINER_REGISTRY_ALLOWED_HOSTS` JSON array setting. Hosts that
+resolve to private-network addresses are rejected even when listed.
+Private-network registries are not supported by this worker configuration.
 
 Scan requests and their PostgreSQL outbox records commit atomically. The
 dispatcher delivers only scan UUIDs to Dramatiq, and worker claims are
@@ -560,9 +570,28 @@ GitHub Actions repository variables, and add the one-time token as the
 `SENTINEL_TOKEN` repository secret. `SENTINEL_TOKEN` is the only credential
 needed by the workflow. The sample workflow grants only `contents: read`,
 checks out without persisting Git credentials, and pins its Actions to commit
-SHAs. For a reusable workflow call, pass the URL/repository/policy inputs and
-the `SENTINEL_TOKEN` secret. Copy the sample workflow and its client into an
-external repository:
+SHAs.
+
+For a centrally reusable workflow, call the tracked workflow under
+`.github/workflows/sentinel-gate-reusable.yml` and pin both workflow and client
+to the same immutable Sentinel commit SHA:
+
+```yaml
+jobs:
+  sentinel:
+    uses: salmanfarismkn/sentinel/.github/workflows/sentinel-gate-reusable.yml@<sentinel-commit-sha>
+    with:
+      sentinel_url: ${{ vars.SENTINEL_URL }}
+      repository_id: ${{ vars.SENTINEL_REPOSITORY_ID }}
+      policy_id: ${{ vars.SENTINEL_POLICY_ID }}
+      sentinel_ref: <sentinel-commit-sha>
+    secrets:
+      SENTINEL_TOKEN: ${{ secrets.SENTINEL_TOKEN }}
+```
+
+The reusable workflow checks out the caller's source and separately checks out
+only the pinned Sentinel gate client. For a standalone copied workflow, copy
+the sample workflow and its client into the external repository:
 
 ```powershell
 $sentinelExamples = "<path-to-sentinel-checkout>\examples\github-actions"

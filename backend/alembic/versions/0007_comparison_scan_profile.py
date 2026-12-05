@@ -7,7 +7,7 @@ Create Date: 2026-12-03
 
 from typing import Sequence, Union
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision: str = "0007_comparison_scan_profile"
@@ -17,19 +17,24 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    columns = {column["name"] for column in sa.inspect(bind).get_columns("scan_sbom_comparisons")}
-    if "scan_profile" not in columns:
-        op.add_column(
-            "scan_sbom_comparisons",
-            sa.Column(
-                "scan_profile",
-                sa.String(length=100),
-                nullable=False,
-                server_default="default",
-            ),
+    if not context.is_offline_mode():
+        bind = op.get_bind()
+        columns = {
+            column["name"]
+            for column in sa.inspect(bind).get_columns("scan_sbom_comparisons")
+        }
+        if "scan_profile" in columns:
+            return
+    op.add_column(
+        "scan_sbom_comparisons",
+        sa.Column(
+            "scan_profile",
+            sa.String(length=100),
+            nullable=False,
+            server_default="default",
         )
-        op.alter_column("scan_sbom_comparisons", "scan_profile", server_default=None)
+    )
+    op.alter_column("scan_sbom_comparisons", "scan_profile", server_default=None)
 
 
 def downgrade() -> None:

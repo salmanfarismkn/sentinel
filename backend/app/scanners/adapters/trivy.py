@@ -1,7 +1,9 @@
 import base64
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -47,6 +49,34 @@ class TrivyInvalidImage(TrivyExecutionError):
     error_code = "trivy_invalid_image"
 
 
+def _validate_registry_destination(registry_host: str) -> None:
+    normalized_registry_host = registry_host.casefold().rstrip(".")
+    allowed_hosts = {
+        host.casefold().rstrip(".")
+        for host in get_settings().container_registry_allowed_hosts
+    }
+    if normalized_registry_host not in allowed_hosts:
+        raise TrivyInvalidImage
+
+    host = (
+        normalized_registry_host.rpartition(":")[0]
+        if ":" in normalized_registry_host
+        else normalized_registry_host
+    )
+    try:
+        try:
+            addresses = {ipaddress.ip_address(host)}
+        except ValueError:
+            addresses = {
+                ipaddress.ip_address(record[4][0])
+                for record in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            }
+    except (OSError, ValueError, IndexError) as error:
+        raise TrivyInvalidImage from error
+    if not addresses or any(not address.is_global for address in addresses):
+        raise TrivyInvalidImage
+
+
 class TrivyAdapter:
     def __init__(
         self,
@@ -85,6 +115,7 @@ class TrivyAdapter:
             raise TrivyInvalidImage from error
         if (username is None) != (password is None):
             raise TrivyInvalidImage
+        _validate_registry_destination(parsed_reference.registry_host)
 
         report_path = workspace_root / "trivy-report.json"
         cache_path = workspace_root / "trivy-cache"

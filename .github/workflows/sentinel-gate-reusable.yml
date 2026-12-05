@@ -1,0 +1,75 @@
+name: Sentinel reusable security gate
+
+on:
+  workflow_call:
+    inputs:
+      sentinel_url:
+        description: Base URL of the Sentinel API
+        required: true
+        type: string
+      repository_id:
+        description: Sentinel repository UUID
+        required: true
+        type: string
+      policy_id:
+        description: Sentinel policy UUID
+        required: true
+        type: string
+      sentinel_ref:
+        description: Full commit SHA or immutable tag containing the Sentinel gate client
+        required: true
+        type: string
+    secrets:
+      SENTINEL_TOKEN:
+        description: Repository-scoped Sentinel CI credential
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  security-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SENTINEL_URL: ${{ inputs.sentinel_url }}
+      SENTINEL_REPOSITORY_ID: ${{ inputs.repository_id }}
+      SENTINEL_POLICY_ID: ${{ inputs.policy_id }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@df80a981bc6edbc4e220a492d3cbe9f5547a6e75
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/sentinel-sbom.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check out the pinned Sentinel gate client
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: salmanfarismkn/sentinel
+          ref: ${{ inputs.sentinel_ref }}
+          path: .sentinel-client
+          sparse-checkout: examples/github-actions/sentinel_gate.py
+          sparse-checkout-cone-mode: false
+
+      - name: Submit SBOM and enforce policy
+        env:
+          SENTINEL_TOKEN: ${{ secrets.SENTINEL_TOKEN }}
+          SENTINEL_SBOM_PATH: ${{ runner.temp }}/sentinel-sbom.cdx.json
+          SENTINEL_COMMIT_SHA: ${{ github.sha }}
+          SENTINEL_BRANCH: ${{ github.head_ref || github.ref_name }}
+          SENTINEL_POLICY_TIMEOUT_SECONDS: "1200"
+        run: python .sentinel-client/examples/github-actions/sentinel_gate.py

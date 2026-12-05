@@ -5,7 +5,6 @@ Revises: 0003_github_jobs
 Create Date: 2026-12-03
 """
 
-import uuid
 from typing import Sequence, Union
 
 from alembic import op
@@ -137,19 +136,10 @@ def upgrade() -> None:
     )
     op.create_index("ix_scan_job_stages_scan_job_id", "scan_job_stages", ["scan_job_id"])
 
-    connection = op.get_bind()
-    existing_jobs = connection.execute(
-        sa.text("SELECT id FROM scan_jobs WHERE state = 'queued'")
-    ).fetchall()
-    if existing_jobs:
-        connection.execute(
-            sa.insert(sa.table(
-                "scan_job_outbox",
-                sa.column("id", sa.Uuid(as_uuid=True)),
-                sa.column("scan_job_id", sa.Uuid(as_uuid=True)),
-            )),
-            [{"id": uuid.uuid4(), "scan_job_id": row.id} for row in existing_jobs],
-        )
+    op.execute(
+        "INSERT INTO scan_job_outbox (id, scan_job_id) "
+        "SELECT gen_random_uuid(), id FROM scan_jobs WHERE state = 'queued'"
+    )
 
 
 def downgrade() -> None:
