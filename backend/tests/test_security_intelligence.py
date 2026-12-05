@@ -5,7 +5,7 @@ import uuid
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -26,10 +26,16 @@ from app.db.models import (
     ScanSBOM,
     ScanSBOMComponent,
     ScanVulnerabilityFinding,
+    SecurityEvent,
+    SecurityPolicy,
+    SecurityPolicyDecision,
+    SecurityPolicyVersion,
     Tenant,
     User,
+    OSVVulnerability,
     VulnerabilityFindingIntelligence,
     VulnerabilityFindingStatus,
+    VulnerabilityRiskAssessment,
     VulnerabilityScan,
     VulnerabilityScanState,
 )
@@ -58,8 +64,12 @@ from app.services.security_intelligence import (
     enrich_completed_vulnerability_scan,
     synchronize_cisa_kev_catalog,
 )
+from app.services.vulnerability_monitoring import (
+    monitor_stored_sboms,
+    refresh_stored_sbom_queries,
+)
 
-NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc)
 
 
 def _kev_entry(cve_id: str = "CVE-2024-12345") -> dict[str, object]:
@@ -541,24 +551,25 @@ def test_refresh_outbox_schedules_dispatches_and_recovers_expired_leases(
     database_engine,
 ) -> None:
     factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
-    assert enqueue_due_scheduled_refreshes(factory, now=NOW) == 2
-    assert enqueue_due_scheduled_refreshes(factory, now=NOW) == 0
+    scheduled_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert enqueue_due_scheduled_refreshes(factory, now=scheduled_at) == 2
+    assert enqueue_due_scheduled_refreshes(factory, now=scheduled_at) == 0
     enqueued: list[uuid.UUID] = []
     assert dispatch_due_intelligence_refreshes(
         factory,
         enqueue=enqueued.append,
-        now=NOW,
+        now=scheduled_at,
     ) == 2
     with Session(database_engine) as db:
         request = db.get(IntelligenceRefreshRequest, enqueued[0])
         assert request is not None
         request.state = IntelligenceRefreshState.RUNNING
         request.attempt_count = 1
-        request.lease_expires_at = NOW
+        request.lease_expires_at = scheduled_at
         db.commit()
     assert recover_abandoned_intelligence_refreshes(
         factory,
-        now=NOW + timedelta(minutes=10),
+        now=scheduled_at + timedelta(minutes=10),
     ) == 1
     with Session(database_engine) as db:
         request = db.get(IntelligenceRefreshRequest, enqueued[0])
@@ -570,7 +581,7 @@ def test_refresh_outbox_schedules_dispatches_and_recovers_expired_leases(
         assert unclaimed.published_at is not None
     assert recover_abandoned_intelligence_refreshes(
         factory,
-        now=NOW + timedelta(hours=2),
+        now=scheduled_at + timedelta(hours=2),
     ) == 1
     with Session(database_engine) as db:
         unclaimed = db.get(IntelligenceRefreshRequest, enqueued[1])
@@ -625,6 +636,47 @@ def test_refresh_worker_persists_retry_then_terminal_failure(
         assert request.attempt_count == 2
         assert state is not None
         assert state.next_sync_at is not None
+
+
+def test_scheduled_osv_refresh_monitors_stored_sboms(
+    database_engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    with factory() as db:
+        request = IntelligenceRefreshRequest(
+            provider=IntelligenceProvider.OSV,
+            request_source="SCHEDULED",
+            state=IntelligenceRefreshState.QUEUED,
+            attempt_count=0,
+            max_attempts=3,
+            available_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+            publish_attempts=0,
+        )
+        db.add(request)
+        db.commit()
+        request_id = request.id
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "app.services.intelligence_refresh.refresh_cached_osv_queries",
+        lambda **_kwargs: set(),
+    )
+    monkeypatch.setattr(
+        "app.services.intelligence_refresh.refresh_stored_sbom_queries",
+        lambda **_kwargs: set(),
+    )
+    monkeypatch.setattr(
+        "app.services.intelligence_refresh.monitor_stored_sboms",
+        lambda **_kwargs: calls.append("stored_sboms") or (0, 0),
+    )
+    process_intelligence_refresh(request_id, session_factory=factory)
+
+    with factory() as db:
+        request = db.get(IntelligenceRefreshRequest, request_id)
+        assert request is not None
+        assert request.state == IntelligenceRefreshState.COMPLETED
+    assert calls == ["stored_sboms"]
 
 
 def test_manual_refresh_endpoint_requires_admin_and_is_tenant_scoped(
@@ -725,6 +777,309 @@ def test_osv_query_failure_is_persisted_as_unavailable_not_no_match(
         )
         assert result is not None
         assert result.status == IntelligenceFindingStatus.UNAVAILABLE
+
+
+def test_new_osv_vulnerability_updates_stored_sbom_without_rescanning(
+    database_engine,
+) -> None:
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    tenant_id, scan_id, old_finding_id = _create_completed_scan(factory)
+    advisory = {
+        "id": "OSV-2026-54321",
+        "aliases": ["CVE-2026-12345"],
+        "summary": "A newly published synthetic vulnerability.",
+        "published": NOW.isoformat(),
+        "modified": NOW.isoformat(),
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "requests"},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [
+                            {"introduced": "0"},
+                            {"fixed": "2.32.0"},
+                        ],
+                    }
+                ],
+                "database_specific": {"severity": "HIGH"},
+            }
+        ],
+        "references": [
+            {"type": "WEB", "url": "https://osv.dev/vulnerability/OSV-2026-54321"}
+        ],
+    }
+    osv = FakeOSVClient(
+        references=[
+            OSVVulnerabilityReference("OSV-2026-54321", NOW.isoformat())
+        ],
+        documents={"OSV-2026-54321": advisory},
+    )
+    synchronize_cisa_kev_catalog(
+        session_factory=factory,
+        client=FakeKEVClient(
+            _kev_payload([_kev_entry("CVE-2026-12345")])
+        ),
+        now=NOW,
+    )
+    with factory() as db:
+        db.delete(db.get(ScanVulnerabilityFinding, old_finding_id))
+        scan = db.get(VulnerabilityScan, scan_id)
+        assert scan is not None
+        job = db.get(ScanJob, scan.scan_job_id)
+        assert job is not None
+        policy = SecurityPolicy(
+            tenant_id=tenant_id,
+            name="block-vulnerability-findings",
+            latest_version=1,
+        )
+        db.add(policy)
+        db.flush()
+        policy_version = SecurityPolicyVersion(
+            policy_id=policy.id,
+            version=1,
+            definition={
+                "name": "block-vulnerability-findings",
+                "rules": [
+                    {
+                        "id": "block-vulnerability",
+                        "condition": {
+                            "field": "finding_type",
+                            "operator": "equals",
+                            "value": "vulnerability",
+                        },
+                        "action": "BLOCK",
+                    }
+                ],
+            },
+        )
+        db.add(policy_version)
+        db.flush()
+        db.add(
+            SecurityPolicyDecision(
+                tenant_id=tenant_id,
+                repository_id=job.repository_id,
+                scan_id=job.id,
+                commit_sha=job.commit_sha,
+                policy_id=policy.id,
+                policy_version_id=policy_version.id,
+                policy_version=1,
+                decision="PASS",
+                triggered_rules=[],
+                rejected_evidence=[],
+                relevant_findings=[],
+                evaluated_at=NOW,
+                evaluation_source="CI",
+            )
+        )
+        db.commit()
+        policy_id = policy.id
+
+    failed = refresh_stored_sbom_queries(
+        session_factory=factory,
+        client=osv,  # type: ignore[arg-type]
+        now=NOW,
+    )
+    assert failed == set()
+    discovered, reevaluated = monitor_stored_sboms(
+        session_factory=factory,
+        now=NOW,
+    )
+    assert discovered == 1
+    assert reevaluated == 1
+    assert len(osv.queries) == 1
+    assert osv.queries[0].package_name == "requests"
+    assert osv.queries[0].version == "2.31.0"
+
+    with factory() as db:
+        findings = list(
+            db.scalars(
+                select(ScanVulnerabilityFinding).where(
+                    ScanVulnerabilityFinding.vulnerability_scan_id == scan_id
+                )
+            )
+        )
+        assert len(findings) == 1
+        assert findings[0].vulnerability_id == "CVE-2026-12345"
+        assert findings[0].installed_version == "2.31.0"
+        assert findings[0].status == VulnerabilityFindingStatus.NEW
+        risk = db.scalar(
+            select(VulnerabilityRiskAssessment).where(
+                VulnerabilityRiskAssessment.finding_id == findings[0].id
+            )
+        )
+        assert risk is not None
+        assert risk.score > 0
+        kev = db.scalar(
+            select(VulnerabilityFindingIntelligence).where(
+                VulnerabilityFindingIntelligence.finding_id == findings[0].id,
+                VulnerabilityFindingIntelligence.provider == IntelligenceProvider.CISA_KEV,
+            )
+        )
+        assert kev is not None
+        assert kev.status == IntelligenceFindingStatus.MATCHED
+        assert db.get(VulnerabilityScan, scan_id).state == VulnerabilityScanState.COMPLETED
+        assert db.scalar(select(func.count()).select_from(ScanJob)) == 1
+        assert db.scalar(select(func.count()).select_from(ScanSBOM)) == 1
+
+        decisions = list(
+            db.scalars(
+                select(SecurityPolicyDecision)
+                .where(SecurityPolicyDecision.policy_id == policy_id)
+                .order_by(SecurityPolicyDecision.evaluated_at)
+            )
+        )
+        assert [decision.decision for decision in decisions] == ["PASS", "BLOCK"]
+        assert decisions[0].evaluation_source == "CI"
+        assert decisions[1].evaluation_source == "INTELLIGENCE_UPDATE"
+        assert db.scalar(
+            select(func.count()).select_from(SecurityEvent).where(
+                SecurityEvent.event_type == "VULNERABILITY_DISCOVERED",
+                SecurityEvent.notification_state == "PENDING",
+            )
+        ) == 1
+        assert db.scalar(
+            select(func.count()).select_from(SecurityEvent).where(
+                SecurityEvent.event_type == "POLICY_REEVALUATED",
+            )
+        ) == 1
+
+    assert monitor_stored_sboms(session_factory=factory, now=NOW) == (0, 0)
+    with factory() as db:
+        assert db.scalar(
+            select(func.count()).select_from(ScanVulnerabilityFinding).where(
+                ScanVulnerabilityFinding.vulnerability_scan_id == scan_id
+            )
+        ) == 1
+        assert db.scalar(
+            select(func.count()).select_from(SecurityPolicyDecision).where(
+                SecurityPolicyDecision.policy_id == policy_id
+            )
+        ) == 2
+
+
+def test_updated_osv_advisory_appends_event_and_policy_decision(
+    database_engine,
+) -> None:
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    tenant_id, scan_id, _ = _create_completed_scan(factory)
+    advisory = _osv_document()
+    enrich_completed_vulnerability_scan(
+        scan_id,
+        session_factory=factory,
+        osv_client=FakeOSVClient(
+            references=[
+                OSVVulnerabilityReference("OSV-2024-123", NOW.isoformat())
+            ],
+            documents={"OSV-2024-123": advisory},
+        ),  # type: ignore[arg-type]
+    )
+    with factory() as db:
+        scan = db.get(VulnerabilityScan, scan_id)
+        assert scan is not None
+        job = db.get(ScanJob, scan.scan_job_id)
+        assert job is not None
+        osv_vulnerability = db.get(OSVVulnerability, "OSV-2024-123")
+        assert osv_vulnerability is not None
+        original_modified_at = osv_vulnerability.modified_at
+        osv_vulnerability.modified_at = NOW + timedelta(hours=1)
+        policy = SecurityPolicy(
+            tenant_id=tenant_id,
+            name="block-vulnerability-findings",
+            latest_version=1,
+        )
+        db.add(policy)
+        db.flush()
+        policy_version = SecurityPolicyVersion(
+            policy_id=policy.id,
+            version=1,
+            definition={
+                "name": "block-vulnerability-findings",
+                "rules": [
+                    {
+                        "id": "block-vulnerability",
+                        "condition": {
+                            "field": "finding_type",
+                            "operator": "equals",
+                            "value": "vulnerability",
+                        },
+                        "action": "BLOCK",
+                    }
+                ],
+            },
+        )
+        db.add(policy_version)
+        db.flush()
+        db.add(
+            SecurityPolicyDecision(
+                tenant_id=tenant_id,
+                repository_id=job.repository_id,
+                scan_id=job.id,
+                commit_sha=job.commit_sha,
+                policy_id=policy.id,
+                policy_version_id=policy_version.id,
+                policy_version=1,
+                decision="PASS",
+                triggered_rules=[],
+                rejected_evidence=[],
+                relevant_findings=[],
+                evaluated_at=NOW,
+                evaluation_source="CI",
+            )
+        )
+        db.commit()
+        policy_id = policy.id
+
+    assert original_modified_at is not None
+    discovered, reevaluated = monitor_stored_sboms(
+        session_factory=factory,
+        now=NOW,
+    )
+
+    assert (discovered, reevaluated) == (0, 1)
+    with factory() as db:
+        decisions = list(
+            db.scalars(
+                select(SecurityPolicyDecision)
+                .where(SecurityPolicyDecision.policy_id == policy_id)
+                .order_by(SecurityPolicyDecision.evaluated_at)
+            )
+        )
+        assert [decision.decision for decision in decisions] == ["PASS", "BLOCK"]
+        assert decisions[0].evaluation_source == "CI"
+        assert decisions[1].evaluation_source == "INTELLIGENCE_UPDATE"
+        event = db.scalar(
+            select(SecurityEvent).where(
+                SecurityEvent.event_type == "VULNERABILITY_INTELLIGENCE_UPDATED",
+            )
+        )
+        assert event is not None
+        assert event.payload["previous"]["intelligence"]["OSV"]["source_updated_at"]
+        assert event.payload["current"]["intelligence"]["OSV"]["source_updated_at"]
+
+
+def test_incomplete_osv_query_does_not_create_a_finding(
+    database_engine,
+) -> None:
+    factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
+    _, scan_id, finding_id = _create_completed_scan(factory)
+    with factory() as db:
+        db.delete(db.get(ScanVulnerabilityFinding, finding_id))
+        db.commit()
+
+    failed = refresh_stored_sbom_queries(
+        session_factory=factory,
+        client=FakeOSVClient(fail_queries=True),  # type: ignore[arg-type]
+        now=NOW,
+    )
+    assert failed
+    assert monitor_stored_sboms(session_factory=factory, now=NOW) == (0, 0)
+    with factory() as db:
+        assert db.scalar(
+            select(func.count()).select_from(ScanVulnerabilityFinding).where(
+                ScanVulnerabilityFinding.vulnerability_scan_id == scan_id
+            )
+        ) == 0
 
 
 def test_scan_analysis_refresh_row_uses_scan_as_idempotency_key(

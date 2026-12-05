@@ -19,9 +19,12 @@ from app.integrations.intelligence.http import IntelligenceUnavailable
 from app.services.security_intelligence import (
     _sync_state,
     enrich_completed_vulnerability_scan,
-    reenrich_all_completed_scans,
     refresh_cached_osv_queries,
     synchronize_cisa_kev_catalog,
+)
+from app.services.vulnerability_monitoring import (
+    monitor_stored_sboms,
+    refresh_stored_sbom_queries,
 )
 
 logger = get_logger(__name__)
@@ -300,12 +303,18 @@ def process_intelligence_refresh(
             )
         elif provider == IntelligenceProvider.OSV:
             failures = refresh_cached_osv_queries(session_factory=session_factory)
+            failures.update(
+                refresh_stored_sbom_queries(session_factory=session_factory)
+            )
+            monitor_stored_sboms(session_factory=session_factory)
             if failures:
                 raise IntelligenceUnavailable
-            reenrich_all_completed_scans(session_factory=session_factory)
         elif provider == IntelligenceProvider.CISA_KEV:
             synchronize_cisa_kev_catalog(session_factory=session_factory)
-            reenrich_all_completed_scans(session_factory=session_factory)
+            monitor_stored_sboms(
+                session_factory=session_factory,
+                discover_osv_findings=False,
+            )
         else:
             raise ValueError("Invalid intelligence refresh request")
     except Exception as error:
@@ -314,7 +323,10 @@ def process_intelligence_refresh(
             error_code = "intelligence_refresh_failed"
         if source != "SCAN":
             try:
-                reenrich_all_completed_scans(session_factory=session_factory)
+                monitor_stored_sboms(
+                    session_factory=session_factory,
+                    discover_osv_findings=False,
+                )
             except SQLAlchemyError:
                 logger.error(
                     "intelligence_refresh_stale_enrichment_update_failed",

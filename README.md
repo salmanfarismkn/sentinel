@@ -296,6 +296,19 @@ catalog synchronization daily by default. HTTP retries honor bounded
 refreshes and interval settings can be adjusted with the
 `SENTINEL_INTELLIGENCE_*` settings in `.env`.
 
+OSV refreshes also query package/version tuples from previously stored SBOMs in
+batches, then use an indexed query key to correlate fresh OSV results with
+components in completed vulnerability scans. Applicable advisories add
+findings to the historical scan and trigger risk recalculation without another
+checkout, SBOM generation, or scanner run. Incomplete or stale query results
+do not create findings or turn into negative matches.
+
+When intelligence changes policy-relevant facts, Sentinel appends a new
+immutable policy decision tagged `INTELLIGENCE_UPDATE`; it never rewrites an
+earlier decision or initiates a deployment rollback. New vulnerability,
+material risk, and policy reevaluation events are persisted as pending
+`security_events` records for notification consumers, alongside audit events.
+
 ### Container image security
 
 Container images are registered against an existing tenant-owned repository.

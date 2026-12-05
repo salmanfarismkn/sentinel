@@ -107,6 +107,14 @@ class SecurityPolicyException(Base):
 class SecurityPolicyDecision(Base):
     __tablename__ = "security_policy_decisions"
     __table_args__ = (
+        UniqueConstraint(
+            "scan_id",
+            "policy_id",
+            "policy_version",
+            "evaluation_source",
+            "evaluation_fingerprint",
+            name="uq_security_policy_decisions_intelligence_fingerprint",
+        ),
         Index(
             "ix_security_policy_decisions_tenant_repo_time",
             "tenant_id",
@@ -146,8 +154,9 @@ class SecurityPolicyDecision(Base):
     relevant_findings: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     evaluation_source: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="MANUAL", server_default="MANUAL"
+        String(32), nullable=False, default="MANUAL", server_default="LEGACY"
     )
+    evaluation_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
