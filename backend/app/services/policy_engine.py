@@ -6,7 +6,9 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.db.models import (
+    ArtifactProvenanceVerification,
     ContainerFinding,
     ContainerScan,
     IntelligenceProvider,
@@ -17,6 +19,7 @@ from app.db.models import (
     ScanSBOM,
     ScanSBOMComparison,
     ScanVulnerabilityFinding,
+    Repository,
     SecretFinding,
     SecretFindingOccurrence,
     VulnerabilityFindingIntelligence,
@@ -345,6 +348,55 @@ def collect_scan_facts(
     container_scan: ContainerScan | None = None,
 ) -> list[PolicyFact]:
     facts: list[PolicyFact] = []
+    sbom = db.scalar(
+        select(ScanSBOM).where(
+            ScanSBOM.scan_job_id == job.id,
+            ScanSBOM.tenant_id == job.tenant_id,
+            ScanSBOM.repository_id == job.repository_id,
+        )
+    )
+    repository = db.scalar(
+        select(Repository).where(
+            Repository.id == job.repository_id,
+            Repository.tenant_id == job.tenant_id,
+        )
+    )
+    provenance = db.scalar(
+        select(ArtifactProvenanceVerification)
+        .where(
+            ArtifactProvenanceVerification.tenant_id == job.tenant_id,
+            ArtifactProvenanceVerification.repository_id == job.repository_id,
+            ArtifactProvenanceVerification.scan_job_id == job.id,
+        )
+        .order_by(
+            ArtifactProvenanceVerification.created_at.desc(),
+            ArtifactProvenanceVerification.id,
+        )
+        .limit(1)
+    )
+    provenance_verified: bool | None = None
+    if provenance is not None:
+        trusted_workflows = get_settings().provenance_trusted_workflows
+        provenance_verified = bool(
+            sbom is not None
+            and repository is not None
+            and provenance.status == "VERIFIED"
+            and provenance.artifact_sha256 == sbom.sha256
+            and provenance.repository_full_name == repository.full_name
+            and provenance.commit_sha == job.commit_sha
+            and provenance.workflow_identity in trusted_workflows
+        )
+    facts.append(
+        PolicyFact(
+            source="provenance",
+            finding_id=None,
+            fields={
+                "finding_type": "provenance",
+                "provenance_verified": provenance_verified,
+            },
+        )
+    )
+
     vulnerability_scan = db.scalar(
         select(VulnerabilityScan).where(
             VulnerabilityScan.scan_job_id == job.id,

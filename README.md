@@ -159,6 +159,28 @@ require an authenticated tenant member. The raw artifact is returned as
 CycloneDX JSON; list endpoints expose normalized metadata with bounded
 pagination.
 
+### Production backup and recovery
+
+The production Compose overlay runs a separate, unprivileged Restic backup
+container. It creates a PostgreSQL custom-format dump and backs up that dump
+with the immutable SBOM artifact volume in one encrypted, off-host snapshot.
+Backup credentials are mounted as Docker secrets and are kept separate from
+`.env.production`. Configure `.env.backup.production` and follow
+[the backup and recovery runbook](./docs/disaster-recovery.md) before starting
+the production overlay. Backups are not considered configured until the remote
+Restic repository has been initialized and a disposable restore has succeeded.
+
+### Application artifact provenance
+
+Sentinel verifies GitHub artifact attestations for a scan's stored SBOM using
+the pinned GitHub CLI verifier. The expected repository and commit are taken
+from the tenant-owned repository and immutable scan job; an operator-configured
+workflow allowlist constrains acceptable signers. Verification attempts and
+the verifier's evidence are stored as immutable history and can feed policy
+evaluation. See [artifact provenance](./docs/artifact-provenance.md) for
+configuration and API details. This is separate from Sentinel's own release
+image signatures and deployment attestations.
+
 ### Secret detection
 
 Every scan runs the pinned Gitleaks CLI against the checked-out repository

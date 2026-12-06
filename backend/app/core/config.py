@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     jwt_issuer: str = "sentinel"
     github_webhook_secret: SecretStr | None = None
     github_token_encryption_key: SecretStr | None = None
+    github_attestation_token: SecretStr | None = None
+    github_attestation_executable: str = "gh"
+    github_attestation_timeout_seconds: int = Field(default=120, ge=1, le=600)
+    github_attestation_verifier_version: str = "2.97.0"
+    provenance_trusted_workflows: list[str] = Field(default_factory=list)
     github_api_url: str = "https://api.github.com"
     scan_job_execution_timeout_seconds: int = Field(default=900, ge=1, le=86400)
     scan_job_max_attempts: int = Field(default=3, ge=1, le=10)

@@ -1,5 +1,6 @@
 from app.db.base import Base
 from app.db.models.audit import AuditEvent
+from app.db.models.provenance import ArtifactProvenanceVerification
 from app.db.models.ci import CIRepositoryCredential
 from app.db.models.container import (
     ContainerFinding,
@@ -68,6 +69,7 @@ from app.db.models.vulnerability import (
 
 __all__ = [
     "AuditEvent",
+    "ArtifactProvenanceVerification",
     "Base",
     "CISAKnownExploitedVulnerability",
     "CIRepositoryCredential",

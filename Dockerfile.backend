@@ -1,6 +1,17 @@
 ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
 ARG GITLEAKS_VERSION=8.30.1
 
+FROM ${PYTHON_IMAGE} AS gh-build
+
+ARG TARGETARCH
+ARG GH_VERSION=2.97.0
+ARG GH_SHA256_AMD64=a2c9b8497e1f85b1ad0dfcb78b5a622e098801b8e461e459e88e1ee12f018112
+ARG GH_SHA256_ARM64=73ea440ecad9c9e284429997ee6f93577bc6f7bc6fba357ef62c53ad8fb641a5
+
+RUN python -c "import hashlib,io,tarfile,urllib.request; arch='${TARGETARCH}'; checksums={'amd64':'${GH_SHA256_AMD64}','arm64':'${GH_SHA256_ARM64}'}; assert arch in checksums, 'Unsupported architecture'; name='gh_${GH_VERSION}_linux_'+arch+'.tar.gz'; data=urllib.request.urlopen('https://github.com/cli/cli/releases/download/v${GH_VERSION}/'+name,timeout=60).read(); assert hashlib.sha256(data).hexdigest()==checksums[arch], 'GitHub CLI checksum mismatch'; archive=tarfile.open(fileobj=io.BytesIO(data),mode='r:gz'); member=archive.extractfile('gh_${GH_VERSION}_linux_'+arch+'/bin/gh'); assert member is not None, 'GitHub CLI binary missing'; open('/usr/local/bin/gh','wb').write(member.read())" \
+    && chmod 0755 /usr/local/bin/gh \
+    && gh version
+
 FROM golang:1.27.4-trixie AS gitleaks-build
 
 ARG GITLEAKS_VERSION
@@ -46,6 +57,8 @@ RUN groupadd --gid 10001 sentinel \
 ENV HOME=/home/sentinel
 
 FROM application AS api
+
+COPY --from=gh-build /usr/local/bin/gh /usr/local/bin/gh
 
 USER sentinel
 EXPOSE 8000

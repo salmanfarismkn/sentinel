@@ -1,0 +1,31 @@
+ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
+FROM ${PYTHON_IMAGE}
+
+ARG TARGETARCH
+ARG RESTIC_VERSION=0.18.1
+ARG RESTIC_SHA256_AMD64=680838f19d67151adba227e1570cdd8af12c19cf1735783ed1ba928bc41f363d
+ARG RESTIC_SHA256_ARM64=87f53fddde38764095e9c058a3b31834052c37e5826d2acf34e18923c006bd45
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends postgresql-client-17 bzip2 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -c "import bz2,hashlib,urllib.request; arch='${TARGETARCH}'; checksums={'amd64':'${RESTIC_SHA256_AMD64}','arm64':'${RESTIC_SHA256_ARM64}'}; assert arch in checksums, 'Unsupported architecture'; name='restic_${RESTIC_VERSION}_linux_'+arch+'.bz2'; data=urllib.request.urlopen('https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/'+name,timeout=60).read(); assert hashlib.sha256(data).hexdigest()==checksums[arch], 'Restic checksum mismatch'; open('/usr/local/bin/restic','wb').write(bz2.decompress(data))" \
+    && chmod 0755 /usr/local/bin/restic \
+    && restic version
+
+WORKDIR /app
+COPY backend/app/ ./app/
+COPY backup/backup-entrypoint.sh /usr/local/bin/sentinel-backup
+
+RUN groupadd --gid 10001 sentinel \
+    && useradd --uid 10001 --gid sentinel --create-home --home-dir /home/sentinel sentinel \
+    && mkdir -p /var/lib/sentinel/artifacts /tmp/sentinel-backup-staging \
+    && chown -R sentinel:sentinel /var/lib/sentinel /home/sentinel /tmp/sentinel-backup-staging \
+    && chmod 0755 /usr/local/bin/sentinel-backup
+
+ENV HOME=/home/sentinel PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+USER sentinel
+ENTRYPOINT ["/usr/local/bin/sentinel-backup"]
+CMD ["schedule"]

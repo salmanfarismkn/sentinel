@@ -1,0 +1,180 @@
+import hashlib
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from app.backup import cli
+from app.backup.cli import BackupConfig, BackupError
+
+
+def _config(tmp_path: Path, *, allow_local: bool = True) -> BackupConfig:
+    restic_password = tmp_path / "restic-password"
+    pgpass = tmp_path / "pgpass"
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    restic_password.write_text("test-restic-password", encoding="utf-8")
+    pgpass.write_text("postgres:5432:sentinel:sentinel_backup:test-db-password", encoding="utf-8")
+    return BackupConfig(
+        repository=str(tmp_path / "restic-repository"),
+        restic_password_file=restic_password,
+        database_url="postgresql://sentinel_backup@localhost:5432/sentinel",
+        pgpass_file=pgpass,
+        artifact_directory=artifacts,
+        integrity_check_percent=100,
+        allow_local_repository=allow_local,
+    )
+
+
+def test_backup_creates_one_snapshot_with_manifest_and_retention(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    (config.artifact_directory / "test.cdx.json").write_text('{"sbom":true}', encoding="utf-8")
+    monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
+    operations: list[tuple[str, list[str]]] = []
+
+    def run(command, *, env, operation):
+        del env
+        operations.append((operation, command))
+        if operation == "pg_dump":
+            Path(command[command.index("--file") + 1]).write_bytes(b"postgres dump")
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    result = cli.backup(config)
+
+    assert result["artifact_count"] == 1
+    assert [operation for operation, _ in operations] == [
+        "pg_dump",
+        "restic_backup",
+        "restic_integrity_check",
+        "restic_retention",
+    ]
+    assert "--read-data" in operations[2][1]
+    assert operations[3][1][operations[3][1].index("--tag") + 1] == "sentinel"
+    assert not (tmp_path / "private-staging" / "database.dump").exists()
+
+
+def test_backup_failure_is_reported_and_staging_is_removed(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
+
+    def run(command, *, env, operation):
+        del env
+        if operation == "pg_dump":
+            Path(command[command.index("--file") + 1]).write_bytes(b"dump")
+        if operation == "restic_integrity_check":
+            raise BackupError(operation, "test failure")
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    with pytest.raises(BackupError, match="test failure"):
+        cli.backup(config)
+    assert not (tmp_path / "private-staging" / "database.dump").exists()
+
+
+def test_production_configuration_rejects_local_repository_and_inline_database_secret(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path, allow_local=False)
+    with pytest.raises(BackupError, match="remote backend"):
+        config.validate()
+
+    invalid = BackupConfig(
+        repository="s3:https://s3.example.test/bucket",
+        restic_password_file=config.restic_password_file,
+        database_url="postgresql://backup:password@db/sentinel",
+        pgpass_file=config.pgpass_file,
+        artifact_directory=config.artifact_directory,
+    )
+    with pytest.raises(BackupError, match="without an embedded password"):
+        invalid.validate()
+
+
+def test_restore_checks_dump_and_artifact_hashes_before_reporting_success(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    payload = tmp_path / "payload"
+    target = tmp_path / "restore"
+    staging = payload / "tmp" / "sentinel-backup-staging"
+    artifact_root = payload / "var" / "lib" / "sentinel" / "artifacts"
+    artifact_root.mkdir(parents=True)
+    staging.mkdir(parents=True)
+    database_dump = staging / "database.dump"
+    database_dump.write_bytes(b"restored database")
+    artifact = artifact_root / "component.cdx.json"
+    artifact.write_bytes(b"restored sbom")
+    manifest = {
+        "backup_id": "test-backup",
+        "created_at": "2026-12-06T00:00:00+00:00",
+        "database_dump": {
+            "path": "database.dump",
+            "size": database_dump.stat().st_size,
+            "sha256": hashlib.sha256(database_dump.read_bytes()).hexdigest(),
+        },
+        "artifacts": [
+            {
+                "path": "component.cdx.json",
+                "size": artifact.stat().st_size,
+                "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            }
+        ],
+    }
+    (staging / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    calls = []
+
+    def run(command, *, env, operation):
+        del command, env
+        calls.append(operation)
+        if operation == "restic_restore":
+            shutil.copytree(payload, target, dirs_exist_ok=True)
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    result = cli.restore(config, snapshot="snapshot-1", target=target)
+
+    assert result["backup_id"] == "test-backup"
+    assert calls == ["restic_integrity_check", "restic_restore"]
+
+
+def test_restore_rejects_tampered_artifacts(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    payload = tmp_path / "payload"
+    target = tmp_path / "restore"
+    staging = payload / "tmp" / "sentinel-backup-staging"
+    artifact_root = payload / "var" / "lib" / "sentinel" / "artifacts"
+    artifact_root.mkdir(parents=True)
+    staging.mkdir(parents=True)
+    dump = staging / "database.dump"
+    dump.write_bytes(b"dump")
+    artifact = artifact_root / "component.cdx.json"
+    artifact.write_bytes(b"tampered")
+    (staging / "manifest.json").write_text(
+        json.dumps(
+            {
+                "backup_id": "test-backup",
+                "created_at": "2026-12-06T00:00:00+00:00",
+                "database_dump": {
+                    "path": "database.dump",
+                    "size": dump.stat().st_size,
+                    "sha256": hashlib.sha256(dump.read_bytes()).hexdigest(),
+                },
+                "artifacts": [
+                    {"path": "component.cdx.json", "size": 6, "sha256": "a" * 64}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run(command, *, env, operation):
+        del command, env
+        if operation == "restic_restore":
+            shutil.copytree(payload, target, dirs_exist_ok=True)
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    with pytest.raises(BackupError, match="SBOM artifacts failed integrity"):
+        cli.restore(config, snapshot="snapshot-1", target=target)
