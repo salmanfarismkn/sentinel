@@ -100,6 +100,42 @@ def test_gh_verification_pins_repository_workflow_commit_and_artifact(tmp_path: 
     assert "test-token-not-for-logs" not in " ".join(command)
 
 
+def test_gh_verification_preserves_configured_cli_auth_context(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    artifact = tmp_path / "sbom.cdx.json"
+    artifact.write_bytes(b"sbom")
+    config_directory = str(tmp_path / "gh-config")
+    appdata_directory = str(tmp_path / "appdata")
+    monkeypatch.setenv("GH_CONFIG_DIR", config_directory)
+    monkeypatch.setenv("APPDATA", appdata_directory)
+    captured_environment = {}
+
+    def runner(command, **kwargs):
+        captured_environment.update(kwargs["env"])
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            _verified_output(hashlib.sha256(artifact.read_bytes()).hexdigest()),
+            "",
+        )
+
+    result = _invoke(
+        artifact,
+        runner=runner,
+        settings=Settings(
+            provenance_trusted_workflows=[WORKFLOW],
+            github_attestation_token=SecretStr(""),
+        ),
+    )
+
+    assert result.status == "VERIFIED"
+    assert captured_environment["GH_CONFIG_DIR"] == config_directory
+    assert captured_environment["APPDATA"] == appdata_directory
+    assert "GH_TOKEN" not in captured_environment
+
+
 def test_modified_artifact_is_rejected_before_attestation_lookup(tmp_path: Path) -> None:
     artifact = tmp_path / "sbom.cdx.json"
     artifact.write_bytes(b"modified")
@@ -173,6 +209,46 @@ def test_missing_attestation_is_persistable_rejection(tmp_path: Path) -> None:
 
     assert result.status == "REJECTED"
     assert result.error_code == "ATTESTATION_MISSING"
+
+
+def test_github_authentication_failure_is_an_error_not_an_invalid_attestation(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "sbom.cdx.json"
+    artifact.write_bytes(b"sbom")
+
+    def runner(command, **_kwargs):
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            "",
+            "To get started with GitHub CLI, please run: gh auth login",
+        )
+
+    result = _invoke(artifact, runner=runner)
+
+    assert result.status == "ERROR"
+    assert result.error_code == "VERIFIER_AUTHENTICATION_FAILED"
+
+
+def test_github_authorization_failure_is_distinct_from_invalid_attestation(
+    tmp_path: Path,
+) -> None:
+    artifact = tmp_path / "sbom.cdx.json"
+    artifact.write_bytes(b"sbom")
+
+    def runner(command, **_kwargs):
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            "",
+            "HTTP 403: Resource not accessible by integration",
+        )
+
+    result = _invoke(artifact, runner=runner)
+
+    assert result.status == "ERROR"
+    assert result.error_code == "VERIFIER_AUTHORIZATION_FAILED"
 
 
 def test_wrong_commit_and_malformed_provenance_fail_closed(tmp_path: Path) -> None:
@@ -323,8 +399,9 @@ def test_provenance_policy_fact_uses_only_latest_persisted_verification(
     client,
     database_engine,
     monkeypatch,
+    tmp_path: Path,
 ) -> None:
-    from app.services import policy_engine
+    from app.services import policy_engine, sbom_artifacts
 
     registered = client.post(
         "/api/v1/auth/register",
@@ -354,6 +431,9 @@ def test_provenance_policy_fact_uses_only_latest_persisted_verification(
     assert repo.status_code == 201
     repository_id = UUID(repo.json()["id"])
     now = datetime.now(timezone.utc)
+    artifact_content = b'{"bomFormat":"CycloneDX"}'
+    artifact_digest = hashlib.sha256(artifact_content).hexdigest()
+    artifact_root = tmp_path / "sbom-artifacts"
     with Session(database_engine) as db:
         job = ScanJob(
             tenant_id=tenant_id,
@@ -372,9 +452,9 @@ def test_provenance_policy_fact_uses_only_latest_persisted_verification(
             commit_sha=COMMIT,
             generated_at=now,
             format="CycloneDX",
-            sha256="b" * 64,
-            artifact_key=f"{tenant_id}/{repository_id}/{job.id}/{'b' * 64}.cdx.json",
-            artifact_size_bytes=8,
+            sha256=artifact_digest,
+            artifact_key=f"{tenant_id}/{repository_id}/{job.id}/{artifact_digest}.cdx.json",
+            artifact_size_bytes=len(artifact_content),
             component_count=0,
             dependency_count=0,
             tool_name="syft",
@@ -401,6 +481,24 @@ def test_provenance_policy_fact_uses_only_latest_persisted_verification(
             )
         )
         db.commit()
+        job_id = job.id
+    artifact_path = (
+        artifact_root
+        / str(tenant_id)
+        / str(repository_id)
+        / str(job_id)
+        / f"{artifact_digest}.cdx.json"
+    )
+    artifact_path.parent.mkdir(parents=True)
+    artifact_path.write_bytes(artifact_content)
+    monkeypatch.setattr(
+        sbom_artifacts.config,
+        "get_settings",
+        lambda: Settings(sbom_artifact_dir=str(artifact_root)),
+    )
+    with Session(database_engine) as db:
+        job = db.get(ScanJob, job_id)
+        assert job is not None
         definition = PolicyDefinition.model_validate(
             {
                 "name": "require-provenance",
@@ -428,6 +526,15 @@ def test_provenance_policy_fact_uses_only_latest_persisted_verification(
         decision = evaluate_policy(definition, facts)
         assert fact.fields["provenance_verified"] is True
         assert decision["decision"] == "BLOCK"
+
+        artifact_path.write_bytes(artifact_content + b"tampered")
+        tampered_fact = next(
+            item
+            for item in collect_scan_facts(db, job=job)
+            if item.source == "provenance"
+        )
+        assert tampered_fact.fields["provenance_verified"] is False
+        artifact_path.write_bytes(artifact_content)
 
         monkeypatch.setattr(
             policy_engine,

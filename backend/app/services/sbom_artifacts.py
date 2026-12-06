@@ -15,6 +15,14 @@ class ArtifactStorageError(Exception):
     pass
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as artifact:
+        for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _root(*, create: bool) -> Path:
     configured = config.get_settings().sbom_artifact_dir
     root = (
@@ -96,7 +104,7 @@ def _store_artifact(
         if destination.exists():
             if (
                 not destination.is_file()
-                or hashlib.sha256(destination.read_bytes()).hexdigest() != sha256
+                or sha256_file(destination) != sha256
             ):
                 raise ArtifactStorageError
             return key, sha256, False

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
 from app.db.models import (
     ArtifactProvenanceVerification,
     ContainerFinding,
@@ -33,6 +34,9 @@ from app.schemas.policy import (
     PolicyField,
     PolicyOperator,
 )
+from app.services.sbom_artifacts import ArtifactStorageError, resolve_sbom_artifact, sha256_file
+
+logger = get_logger(__name__)
 
 FIELD_SOURCES: dict[PolicyField, frozenset[str]] = {
     PolicyField.SEVERITY: frozenset({"vulnerability", "container_vulnerability"}),
@@ -377,6 +381,24 @@ def collect_scan_facts(
     provenance_verified: bool | None = None
     if provenance is not None:
         trusted_workflows = get_settings().provenance_trusted_workflows
+        artifact_integrity_valid = False
+        artifact_integrity_check_failed = False
+        if sbom is not None:
+            try:
+                artifact_integrity_valid = (
+                    sha256_file(resolve_sbom_artifact(sbom.artifact_key)) == sbom.sha256
+                )
+            except (ArtifactStorageError, OSError):
+                artifact_integrity_check_failed = True
+                logger.warning(
+                    "provenance_sbom_artifact_integrity_check_failed",
+                    scan_job_id=str(job.id),
+                )
+            if not artifact_integrity_check_failed and not artifact_integrity_valid:
+                logger.warning(
+                    "provenance_sbom_artifact_integrity_mismatch",
+                    scan_job_id=str(job.id),
+                )
         provenance_verified = bool(
             sbom is not None
             and repository is not None
@@ -385,6 +407,7 @@ def collect_scan_facts(
             and provenance.repository_full_name == repository.full_name
             and provenance.commit_sha == job.commit_sha
             and provenance.workflow_identity in trusted_workflows
+            and artifact_integrity_valid
         )
     facts.append(
         PolicyFact(

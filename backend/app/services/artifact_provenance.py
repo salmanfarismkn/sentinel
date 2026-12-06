@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import re
@@ -11,11 +10,24 @@ from typing import Any
 from pydantic import SecretStr
 
 from app.core.config import Settings, get_settings
+from app.services.sbom_artifacts import sha256_file
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40,64}$")
 _PREDICATE_TYPE = "https://slsa.dev/provenance/v1"
 _MAX_VERIFICATION_OUTPUT_BYTES = 2 * 1024 * 1024
+_AUTHENTICATION_ERROR_MARKERS = (
+    "gh auth login",
+    "populate the gh_token",
+    "http 401",
+    "bad credentials",
+    "requires authentication",
+    "not authenticated",
+    "authentication failed",
+)
+_AUTHORIZATION_ERROR_MARKERS = (
+    "resource not accessible by integration",
+)
 
 
 @dataclass(frozen=True)
@@ -35,23 +47,31 @@ def _failure(error_code: str, *, evidence: dict[str, Any] | None = None) -> Prov
     )
 
 
-def _digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as artifact:
-        for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _command_environment(token: SecretStr | None) -> dict[str, str]:
     environment = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "HOME": os.environ.get("HOME") or os.environ.get("USERPROFILE", "/tmp"),
         "GH_PROMPT_DISABLED": "1",
         "GH_NO_UPDATE_NOTIFIER": "1",
     }
-    if token is not None:
-        environment["GH_TOKEN"] = token.get_secret_value()
+    for name in (
+        "GH_CONFIG_DIR",
+        "GH_HOST",
+        "XDG_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "WINDIR",
+    ):
+        value = os.environ.get(name)
+        if value:
+            environment[name] = value
+    if "GH_CONFIG_DIR" not in environment and os.name == "nt" and environment.get("APPDATA"):
+        environment["GH_CONFIG_DIR"] = str(Path(environment["APPDATA"]) / "GitHub CLI")
+    token_value = token.get_secret_value() if token is not None else None
+    if token_value:
+        environment["GH_TOKEN"] = token_value
     return environment
 
 
@@ -130,7 +150,7 @@ def verify_artifact_provenance(
         return _failure("INVALID_WORKFLOW_IDENTITY")
 
     try:
-        actual_digest = _digest(artifact_path)
+        actual_digest = sha256_file(artifact_path)
     except OSError:
         return _failure("ARTIFACT_UNAVAILABLE")
     if actual_digest != expected_sha256:
@@ -175,6 +195,10 @@ def verify_artifact_provenance(
 
     if result.returncode:
         error_text = (result.stderr or "").lower()
+        if any(marker in error_text for marker in _AUTHENTICATION_ERROR_MARKERS):
+            return ProvenanceOutcome("ERROR", "VERIFIER_AUTHENTICATION_FAILED", None, {})
+        if any(marker in error_text for marker in _AUTHORIZATION_ERROR_MARKERS):
+            return ProvenanceOutcome("ERROR", "VERIFIER_AUTHORIZATION_FAILED", None, {})
         error_code = (
             "ATTESTATION_MISSING"
             if "no attest" in error_text or "not found" in error_text

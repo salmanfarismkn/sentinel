@@ -43,11 +43,16 @@ Pin the accepted workflow identities in the API environment, for example:
 SENTINEL_PROVENANCE_TRUSTED_WORKFLOWS=["acme/service/.github/workflows/release.yml"]
 ```
 
-For private repositories, configure `SENTINEL_GITHUB_ATTESTATION_TOKEN` as a
-deployment secret with the minimum GitHub permissions needed to read the
-repository and attestations. Public repositories may be verified without a
-token, subject to GitHub API rate limits. Never commit the token to
-`.env.example`, a Docker image, or workflow logs.
+Configure `SENTINEL_GITHUB_ATTESTATION_TOKEN` as a deployment secret with the
+minimum GitHub permissions needed to read the repository and attestations.
+The verifier subprocess uses this token or a deliberately provisioned GitHub
+CLI configuration; it does not inherit arbitrary environment variables.
+Public repositories also need an authenticated GitHub CLI context. Never
+commit the token to `.env.example`, a Docker image, or workflow logs.
+For production Compose, inject the token through the deployment environment;
+the production configuration passes it only to the API and excludes it from
+migration, dispatcher, and worker containers. Do not add it to the shared
+`.env.production` file.
 
 The API image installs GitHub CLI 2.97.0 from the upstream release archive and
 verifies its architecture-specific SHA-256 during the image build. The verifier

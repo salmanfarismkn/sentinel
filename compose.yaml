@@ -41,6 +41,8 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    environment:
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
     command: ["alembic", "-c", "alembic.ini", "upgrade", "head"]
     depends_on:
       postgres:
@@ -55,6 +57,7 @@ services:
     env_file:
       - .env
     environment:
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: ${SENTINEL_GITHUB_ATTESTATION_TOKEN-}
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
@@ -88,6 +91,7 @@ services:
     env_file:
       - .env
     environment:
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
       SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
       SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
@@ -142,6 +146,8 @@ services:
       dockerfile: backend/Dockerfile
     env_file:
       - .env
+    environment:
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
     command: ["python", "-m", "app.workers.dispatcher"]
     depends_on:
       migrate:
@@ -162,6 +168,8 @@ services:
       dockerfile: frontend/Dockerfile
     env_file:
       - .env
+    environment:
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
     ports:
       - "5173:5173"
     depends_on:
