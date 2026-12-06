@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     github_attestation_verifier_version: str = "2.97.0"
     provenance_trusted_workflows: list[str] = Field(default_factory=list)
     github_api_url: str = "https://api.github.com"
-    scan_job_execution_timeout_seconds: int = Field(default=900, ge=1, le=86400)
+    scan_job_execution_timeout_seconds: int = Field(default=1200, ge=1, le=86400)
     scan_job_max_attempts: int = Field(default=3, ge=1, le=10)
     scan_job_retry_base_seconds: int = Field(default=5, ge=1, le=3600)
     scan_job_retry_max_seconds: int = Field(default=300, ge=1, le=86400)
@@ -59,6 +59,9 @@ class Settings(BaseSettings):
         }
     )
     grype_db_cache_dir: str | None = None
+    grype_db_init_timeout_seconds: int = Field(default=360, ge=1, le=1800)
+    grype_db_init_max_attempts: int = Field(default=2, ge=1, le=5)
+    grype_db_retry_delay_seconds: float = Field(default=1, ge=0, le=30)
     registry_credentials_encryption_key: SecretStr | None = None
     scan_git_timeout_seconds: int = Field(default=300, ge=1, le=3600)
     scan_syft_timeout_seconds: int = Field(default=600, ge=1, le=3600)

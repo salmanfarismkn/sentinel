@@ -147,7 +147,7 @@ services:
     volumes: !override
       - sbom_artifacts:/var/lib/sentinel/artifacts
       - grype_cache:/var/lib/sentinel/grype-cache
-    stop_grace_period: 11m
+    stop_grace_period: 21m
     networks:
       - app
       - data

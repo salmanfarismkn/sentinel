@@ -251,7 +251,13 @@ validated CycloneDX SBOM. The adapter passes an argument array (never a shell
 command), limits execution time and output size, and stores the original JSON
 report as a tenant-scoped content-addressed artifact before normalization.
 Grype's database cache is isolated in a worker-only Docker volume and is not
-mounted into the API container.
+mounted into the API container. The worker validates the cache, checks for a
+new database, and retries initialization within a bounded timeout. A
+cross-process lock on the shared cache prevents concurrent first scans from
+downloading the same database. Scans disable implicit database updates after
+preparation, so initialization failures are reported separately from matching
+failures. The cache directory and initialization limits are configurable with
+`SENTINEL_GRYPE_DB_CACHE_DIR` and the `SENTINEL_GRYPE_DB_INIT_*` settings.
 
 Findings are associated only through parsed PURLs and component versions;
 missing or ambiguous package identity fails that vulnerability stage instead
@@ -448,6 +454,9 @@ tool parallelism.
 Compose gives the Dramatiq worker a graceful-shutdown window before forced
 termination. The API mounts the artifact volume read-only; only the worker
 writes SBOM and Grype artifacts.
+The default scan-job deadline is 20 minutes to allow first-time Grype database
+initialization and matching to complete; the Dramatiq and Compose shutdown
+windows are aligned with that deadline.
 
 Check service and migration status:
 

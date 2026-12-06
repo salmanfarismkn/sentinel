@@ -29,7 +29,10 @@ from app.db.models import (
     VulnerabilityScan,
     VulnerabilityScanState,
 )
-from app.scanners.adapters.grype import GrypeTimeout
+from app.scanners.adapters.grype import (
+    GrypeDatabaseInitializationError,
+    GrypeTimeout,
+)
 from app.services.auth import hash_password, issue_access_token
 from app.services.sbom_artifacts import resolve_sbom_artifact, store_sbom_artifact
 from app.services.vulnerability_analysis import (
@@ -653,9 +656,21 @@ def test_lifecycle_requires_exact_scanner_fixed_version(
         assert previous_finding.closed_in_scan_id == current_scan_id
 
 
+@pytest.mark.parametrize(
+    ("error", "error_code"),
+    [
+        (GrypeTimeout(), "grype_timeout"),
+        (
+            GrypeDatabaseInitializationError(),
+            "grype_database_initialization_failed",
+        ),
+    ],
+)
 def test_vulnerability_failure_is_persisted_without_fabricated_findings(
     database_engine,
     tmp_path: Path,
+    error: Exception,
+    error_code: str,
 ) -> None:
     _configure_artifacts(tmp_path)
     factory = sessionmaker(bind=database_engine, autoflush=False, expire_on_commit=False)
@@ -668,13 +683,13 @@ def test_vulnerability_failure_is_persisted_without_fabricated_findings(
     )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    with pytest.raises(GrypeTimeout):
+    with pytest.raises(type(error)):
         analyze_vulnerabilities(
             job=job,
             sbom_id=sbom_id,
             workspace=workspace,
             session_factory=factory,
-            adapter=FakeGrypeAdapter(error=GrypeTimeout()),
+            adapter=FakeGrypeAdapter(error=error),
         )
 
     with Session(database_engine) as db:
@@ -683,7 +698,7 @@ def test_vulnerability_failure_is_persisted_without_fabricated_findings(
         )
         assert scan is not None
         assert scan.state == VulnerabilityScanState.FAILED
-        assert scan.last_error_code == "grype_timeout"
+        assert scan.last_error_code == error_code
         assert db.scalar(
             select(ScanVulnerabilityFinding).where(
                 ScanVulnerabilityFinding.vulnerability_scan_id == scan.id

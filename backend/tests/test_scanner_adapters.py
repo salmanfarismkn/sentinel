@@ -1,6 +1,10 @@
 import base64
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +16,7 @@ from app.scanners.adapters.git import (
 )
 from app.scanners.adapters.grype import (
     GrypeAdapter,
+    GrypeDatabaseInitializationError,
     GrypeExecutionError,
     GrypeInvalidSBOM,
     GrypeOutputTooLarge,
@@ -278,7 +283,7 @@ def test_syft_adapter_requests_cyclonedx_and_limits_output(tmp_path: Path) -> No
     output_path = tmp_path / "sbom.cdx.json"
     calls: list[list[str]] = []
 
-    def runner(arguments: list[str], **kwargs) -> None:
+    def runner(arguments: list[str], **kwargs) -> str | None:
         calls.append(arguments)
         assert kwargs["cwd"] == repository_path
         output_path.write_bytes(content)
@@ -328,7 +333,10 @@ def test_syft_rejects_oversized_output(tmp_path: Path) -> None:
         ).generate(repository_path=repository_path, output_path=output_path)
 
 
-def test_grype_adapter_scans_sbom_using_argv_and_bounded_output(tmp_path: Path) -> None:
+def test_grype_adapter_scans_sbom_using_argv_and_bounded_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sbom_path = workspace / "sbom.cdx.json"
@@ -336,13 +344,23 @@ def test_grype_adapter_scans_sbom_using_argv_and_bounded_output(tmp_path: Path) 
     output_path = workspace / "grype.json"
     content = b'{"matches":[]}'
     calls: list[list[str]] = []
+    scan_environment: dict[str, str] = {}
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
 
     def runner(arguments: list[str], **kwargs) -> None:
         calls.append(arguments)
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
         assert kwargs["cwd"] == workspace
         assert kwargs["timeout_seconds"] == 10
         assert kwargs["size_limited_path"] == output_path
         assert kwargs["max_size_bytes"] == 1024
+        scan_environment.update(kwargs["env"])
         output_path.write_bytes(content)
 
     result = GrypeAdapter(
@@ -353,27 +371,42 @@ def test_grype_adapter_scans_sbom_using_argv_and_bounded_output(tmp_path: Path) 
     ).scan(sbom_path=sbom_path, output_path=output_path, workspace=workspace)
 
     assert result == content
-    assert calls == [
-        [
-            "grype",
-            f"sbom:{sbom_path}",
-            "--output",
-            "json",
-            "--file",
-            str(output_path),
-            "--by-cve",
-            "--quiet",
-        ]
+    assert calls[-1] == [
+        "grype",
+        f"sbom:{sbom_path}",
+        "--output",
+        "json",
+        "--file",
+        str(output_path),
+        "--by-cve",
+        "--quiet",
     ]
+    assert calls[:2] == [
+        ["grype", "db", "status", "--output", "json"],
+        ["grype", "db", "check", "--output", "json"],
+    ]
+    assert scan_environment["GRYPE_DB_AUTO_UPDATE"] == "false"
+    assert scan_environment["GRYPE_DB_CACHE_DIR"]
 
 
-def test_grype_maps_timeout_failure_and_output_limit(tmp_path: Path) -> None:
+def test_grype_maps_timeout_failure_and_output_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sbom_path = workspace / "sbom.cdx.json"
     sbom_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
 
-    def timeout(*_args, **_kwargs) -> None:
+    def timeout(arguments: list[str], **_kwargs) -> str | None:
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
         raise ProcessTimeoutError
 
     with pytest.raises(GrypeTimeout):
@@ -383,7 +416,11 @@ def test_grype_maps_timeout_failure_and_output_limit(tmp_path: Path) -> None:
             workspace=workspace,
         )
 
-    def failed(*_args, **_kwargs) -> None:
+    def failed(arguments: list[str], **_kwargs) -> str | None:
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
         raise ProcessExecutionError
 
     with pytest.raises(GrypeExecutionError):
@@ -393,7 +430,11 @@ def test_grype_maps_timeout_failure_and_output_limit(tmp_path: Path) -> None:
             workspace=workspace,
         )
 
-    def oversized(_arguments: list[str], **kwargs) -> None:
+    def oversized(arguments: list[str], **kwargs) -> str | None:
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
         assert kwargs["max_size_bytes"] == 32
         (workspace / "large.json").write_bytes(b"x" * 33)
 
@@ -406,6 +447,220 @@ def test_grype_maps_timeout_failure_and_output_limit(tmp_path: Path) -> None:
             output_path=workspace / "large.json",
             workspace=workspace,
         )
+
+
+def _grype_test_settings(cache_dir: Path) -> SimpleNamespace:
+    return SimpleNamespace(
+        grype_executable="grype",
+        scan_grype_timeout_seconds=10,
+        scan_max_grype_output_bytes=1024,
+        grype_db_cache_dir=str(cache_dir),
+        grype_db_init_timeout_seconds=5,
+        grype_db_init_max_attempts=2,
+        grype_db_retry_delay_seconds=0,
+    )
+
+
+def test_grype_retries_temporary_database_initialization_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+    output_path = workspace / "grype.json"
+    content = b'{"matches":[]}'
+    state = {"valid": False, "updates": 0}
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        calls.append(arguments)
+        if arguments[1:3] == ["db", "status"]:
+            if not state["valid"]:
+                raise ProcessExecutionError
+            return json.dumps({"valid": state["valid"]})
+        if arguments[1:3] == ["db", "update"]:
+            state["updates"] += 1
+            if state["updates"] == 1:
+                raise ProcessExecutionError
+            state["valid"] = True
+            return None
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
+        output_path.write_bytes(content)
+        return None
+
+    result = GrypeAdapter(process_runner=runner).scan(
+        sbom_path=sbom_path,
+        output_path=output_path,
+        workspace=workspace,
+    )
+
+    assert result == content
+    assert state["updates"] == 2
+    assert [call[1:3] for call in calls].count(["db", "update"]) == 2
+    assert calls[-1][1].startswith("sbom:")
+
+
+def test_grype_fails_closed_when_database_remains_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        calls.append(arguments)
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":false}'
+        if arguments[1:3] == ["db", "update"]:
+            return None
+        raise AssertionError("Grype scan must not run with an invalid database")
+
+    with pytest.raises(GrypeDatabaseInitializationError) as error:
+        GrypeAdapter(process_runner=runner).scan(
+            sbom_path=sbom_path,
+            output_path=workspace / "grype.json",
+            workspace=workspace,
+        )
+
+    assert error.value.error_code == "grype_database_initialization_failed"
+    assert [call[1:3] for call in calls].count(["db", "update"]) == 2
+
+
+def test_grype_refreshes_valid_database_when_update_is_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+    output_path = workspace / "grype.json"
+    state = {"update_available": True, "updates": 0}
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        calls.append(arguments)
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            return json.dumps({"updateAvailable": state["update_available"]})
+        if arguments[1:3] == ["db", "update"]:
+            state["updates"] += 1
+            state["update_available"] = False
+            return None
+        output_path.write_bytes(b'{"matches":[]}')
+        return None
+
+    GrypeAdapter(process_runner=runner).scan(
+        sbom_path=sbom_path,
+        output_path=output_path,
+        workspace=workspace,
+    )
+
+    assert state["updates"] == 1
+    assert [call[1:3] for call in calls].count(["db", "check"]) == 1
+    assert [call[1:3] for call in calls].count(["db", "update"]) == 1
+    assert calls[-1][1].startswith("sbom:")
+
+
+def test_grype_retries_temporary_database_check_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sbom_path = workspace / "sbom.cdx.json"
+    sbom_path.write_text("{}", encoding="utf-8")
+    output_path = workspace / "grype.json"
+    checks = 0
+    monkeypatch.setattr(
+        "app.scanners.adapters.grype.get_settings",
+        lambda: _grype_test_settings(tmp_path / "grype-cache"),
+    )
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        nonlocal checks
+        if arguments[1:3] == ["db", "status"]:
+            return '{"valid":true}'
+        if arguments[1:3] == ["db", "check"]:
+            checks += 1
+            if checks == 1:
+                raise ProcessExecutionError
+            return '{"updateAvailable":false}'
+        output_path.write_bytes(b'{"matches":[]}')
+        return None
+
+    GrypeAdapter(process_runner=runner).scan(
+        sbom_path=sbom_path,
+        output_path=output_path,
+        workspace=workspace,
+    )
+
+    assert checks == 2
+
+
+def test_concurrent_grype_scans_initialize_shared_cache_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "shared-grype-cache"
+    settings = _grype_test_settings(cache_dir)
+    monkeypatch.setattr("app.scanners.adapters.grype.get_settings", lambda: settings)
+    state_lock = threading.Lock()
+    state = {"valid": False, "updates": 0}
+    content = b'{"matches":[]}'
+
+    def runner(arguments: list[str], **_kwargs) -> str | None:
+        if arguments[1:3] == ["db", "status"]:
+            with state_lock:
+                return json.dumps({"valid": state["valid"]})
+        if arguments[1:3] == ["db", "update"]:
+            with state_lock:
+                state["updates"] += 1
+            time.sleep(0.05)
+            with state_lock:
+                state["valid"] = True
+            return None
+        if arguments[1:3] == ["db", "check"]:
+            return '{"updateAvailable":false}'
+        output_path = Path(arguments[arguments.index("--file") + 1])
+        output_path.write_bytes(content)
+        return None
+
+    def scan(index: int) -> bytes:
+        workspace = tmp_path / f"workspace-{index}"
+        workspace.mkdir()
+        sbom_path = workspace / "sbom.cdx.json"
+        sbom_path.write_text("{}", encoding="utf-8")
+        return GrypeAdapter(process_runner=runner).scan(
+            sbom_path=sbom_path,
+            output_path=workspace / "grype.json",
+            workspace=workspace,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(scan, (1, 2)))
+
+    assert results == [content, content]
+    assert state["updates"] == 1
 
 
 def test_grype_rejects_missing_sbom_before_execution(tmp_path: Path) -> None:
