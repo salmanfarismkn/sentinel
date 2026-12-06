@@ -246,6 +246,11 @@ def backup(config: BackupConfig) -> dict[str, object]:
             operation="restic_backup",
             timeout_seconds=config.command_timeout_seconds,
         )
+        if _artifact_inventory(config.artifact_directory) != manifest["artifacts"]:
+            raise BackupError(
+                "artifact_consistency",
+                "SBOM artifacts changed while the backup snapshot was created",
+            )
         check_option = (
             "--read-data"
             if config.integrity_check_percent == 100
@@ -372,7 +377,7 @@ def restore(config: BackupConfig, *, snapshot: str, target: Path) -> dict[str, o
         "backup_id": manifest["backup_id"],
         "created_at": manifest["created_at"],
         "artifact_count": len(manifest["artifacts"]),
-        "database_dump": str(_manifest_path(target) / "database.dump"),
+        "database_dump": str(_manifest_path(target).parent / "database.dump"),
     }
     LOGGER.info("restore_completed", extra={"backup_id": result["backup_id"]})
     return result

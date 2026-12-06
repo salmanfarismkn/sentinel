@@ -1,19 +1,68 @@
 ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
-FROM ${PYTHON_IMAGE}
 
-ARG TARGETARCH
-ARG RESTIC_VERSION=0.18.1
-ARG RESTIC_SHA256_AMD64=680838f19d67151adba227e1570cdd8af12c19cf1735783ed1ba928bc41f363d
-ARG RESTIC_SHA256_ARM64=87f53fddde38764095e9c058a3b31834052c37e5826d2acf34e18923c006bd45
+FROM golang:1.27.4-trixie AS restic-build
+
+ARG RESTIC_VERSION=0.19.1
+ARG RESTIC_COMMIT=6aa3a516ce654808a1f28f9fa21e9b7c8e6e90bf
+
+RUN git init /src \
+    && git -C /src remote add origin https://github.com/restic/restic.git \
+    && git -C /src fetch --depth 1 origin "${RESTIC_COMMIT}" \
+    && git -C /src checkout --detach FETCH_HEAD
+
+WORKDIR /src
+
+RUN useradd --uid 10002 --create-home resticbuilder \
+    && chown -R resticbuilder:resticbuilder /src \
+    && install -d -o resticbuilder -g resticbuilder /out
+
+USER resticbuilder
+ENV GOPATH=/home/resticbuilder/go \
+    GOCACHE=/home/resticbuilder/.cache/go-build
+
+RUN GOTOOLCHAIN=local go get \
+        github.com/klauspost/compress@v1.18.7 \
+        golang.org/x/crypto@v0.58.0 \
+        golang.org/x/mod@v0.41.0 \
+        golang.org/x/net@v0.62.0 \
+        golang.org/x/text@v0.43.0 \
+        google.golang.org/grpc@v1.83.2 \
+    && GOTOOLCHAIN=local go mod tidy \
+    && GOTOOLCHAIN=local go test -vet=off ./internal/archiver ./internal/backend/... \
+    && GOTOOLCHAIN=local go run build.go -o /out/restic \
+    && test "$(/out/restic version | cut -d ' ' -f 2)" = "${RESTIC_VERSION}"
+
+FROM ${PYTHON_IMAGE} AS backup
+
+ARG POSTGRES_CLIENT_VERSION=16.16-1.pgdg13+1
 
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends postgresql-client-17 bzip2 ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl gpg \
+    && install -d -m 0755 /usr/share/keyrings \
+    && curl --fail --silent --show-error --location \
+        https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+        --output /tmp/apt.postgresql.org.asc \
+    && test "$(gpg --show-keys --with-colons /tmp/apt.postgresql.org.asc | awk -F: '$1 == "fpr" { print $10; exit }')" = \
+        "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" \
+    && gpg --dearmor --output /usr/share/keyrings/postgresql.gpg /tmp/apt.postgresql.org.asc \
+    && printf '%s\n' \
+        'Types: deb' \
+        'URIs: https://apt.postgresql.org/pub/repos/apt' \
+        'Suites: trixie-pgdg' \
+        'Architectures: amd64 arm64' \
+        'Components: main' \
+        'Signed-By: /usr/share/keyrings/postgresql.gpg' \
+        > /etc/apt/sources.list.d/pgdg.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "postgresql-client-16=${POSTGRES_CLIENT_VERSION}" \
+    && apt-get purge -y --auto-remove curl gpg \
+    && rm -f /tmp/apt.postgresql.org.asc \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python -c "import bz2,hashlib,urllib.request; arch='${TARGETARCH}'; checksums={'amd64':'${RESTIC_SHA256_AMD64}','arm64':'${RESTIC_SHA256_ARM64}'}; assert arch in checksums, 'Unsupported architecture'; name='restic_${RESTIC_VERSION}_linux_'+arch+'.bz2'; data=urllib.request.urlopen('https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/'+name,timeout=60).read(); assert hashlib.sha256(data).hexdigest()==checksums[arch], 'Restic checksum mismatch'; open('/usr/local/bin/restic','wb').write(bz2.decompress(data))" \
-    && chmod 0755 /usr/local/bin/restic \
-    && restic version
+COPY --from=restic-build /out/restic /usr/local/bin/restic
+RUN restic version
 
 WORKDIR /app
 COPY backend/app/ ./app/

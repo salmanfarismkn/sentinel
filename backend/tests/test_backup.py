@@ -73,6 +73,28 @@ def test_backup_failure_is_reported_and_staging_is_removed(tmp_path: Path, monke
     assert not (tmp_path / "private-staging" / "database.dump").exists()
 
 
+def test_backup_rejects_artifact_changes_during_snapshot(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    artifact = config.artifact_directory / "test.cdx.json"
+    artifact.write_text('{"before":true}', encoding="utf-8")
+    monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
+    operations: list[str] = []
+
+    def run(command, *, env, operation, timeout_seconds):
+        del env, timeout_seconds
+        operations.append(operation)
+        if operation == "pg_dump":
+            Path(command[command.index("--file") + 1]).write_bytes(b"dump")
+        elif operation == "restic_backup":
+            artifact.write_text('{"after":true}', encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    with pytest.raises(BackupError, match="changed while the backup snapshot"):
+        cli.backup(config)
+    assert operations == ["pg_dump", "restic_backup"]
+
+
 def test_production_configuration_rejects_local_repository_and_inline_database_secret(
     tmp_path: Path,
 ) -> None:
@@ -136,6 +158,9 @@ def test_restore_checks_dump_and_artifact_hashes_before_reporting_success(
     result = cli.restore(config, snapshot="snapshot-1", target=target)
 
     assert result["backup_id"] == "test-backup"
+    assert result["database_dump"] == str(
+        target / "tmp" / "sentinel-backup-staging" / "database.dump"
+    )
     assert calls == ["restic_integrity_check", "restic_restore"]
 
 

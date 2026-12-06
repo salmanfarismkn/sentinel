@@ -1,7 +1,7 @@
 # Sentinel backup and recovery
 
 The production overlay runs a dedicated, unprivileged backup container. It uses
-PostgreSQL `pg_dump` custom format and Restic 0.18.1 to write one encrypted,
+PostgreSQL `pg_dump` custom format and Restic 0.19.1 to write one encrypted,
 off-host snapshot containing the database dump, a SHA-256 manifest, and the
 SBOM artifact volume. It does not mount the Docker socket or share application
 credentials. The repository must use a remote Restic backend; local filesystem
@@ -31,17 +31,20 @@ The database URL must not contain a password. The `pgpass` file format is:
 postgres:5432:sentinel:sentinel_backup:<password>
 ```
 
-Grant the backup role connection and read access without granting it ownership
-or write access:
+Create the backup role and set its password interactively with `\password` so
+the secret is not present in shell history or a logged SQL command. Use the
+same high-entropy password in the protected `pgpass` file. Grant the role
+connection and read access without granting it ownership or write access:
 
-```sql
+```psql
 CREATE ROLE sentinel_backup LOGIN;
+\password sentinel_backup
 GRANT CONNECT ON DATABASE sentinel TO sentinel_backup;
 GRANT pg_read_all_data TO sentinel_backup;
 ```
 
-Set that role's password only in the protected `pgpass` file. Validate that
-`pg_dump` can read every schema used by Sentinel before enabling the schedule.
+Validate that `pg_dump` can read every schema used by Sentinel before enabling
+the schedule.
 The same remote object-store identity is mounted only in the backup container.
 
 ## Initialize and run scheduled backups
@@ -71,6 +74,8 @@ tagged `sentinel`, after backup and integrity-check commands succeed:
 - `BACKUP_KEEP_WEEKLY` (default 4)
 - `BACKUP_KEEP_MONTHLY` (default 12)
 - `BACKUP_INTEGRITY_CHECK_PERCENT` (1-100; 100 reads all data)
+- `BACKUP_COMMAND_TIMEOUT_SECONDS` (default 14,400 seconds)
+- `BACKUP_RETRY_ATTEMPTS` (default 3 per scheduled run)
 
 Inspect status without printing credentials:
 
@@ -115,12 +120,30 @@ docker compose \
 
 The directory contains the custom-format `database.dump` and
 `var/lib/sentinel/artifacts`. The restore command checks the database dump and
-every restored SBOM against the encrypted snapshot manifest. Then use an
-isolated PostgreSQL container and a disposable volume/network to restore the
-dump and verify database contents. Do not connect this container to the
-production network or reuse the production PostgreSQL volume. Validate the
-artifact directory and database records refer to matching artifact keys and
-SHA-256 digests before treating the restore as verified.
+every restored SBOM against the encrypted snapshot manifest. Then use an isolated PostgreSQL container and a disposable volume/network to
+restore the dump with the `pg_restore` client from the same backup image. The
+backup image's PostgreSQL client version must be at least as new as the
+`pg_dump` archive format. The backup image includes PostgreSQL 16 client tools to match
+the default PostgreSQL 16 server image; it can connect to the target PostgreSQL
+service:
+
+```sh
+docker compose \
+  --env-file .env.production \
+  --env-file .env.backup.production \
+  -f compose.yaml -f compose.production.yaml run --rm \
+  -v /etc/sentinel/restore/pgpass:/tmp/restore-pgpass:ro \
+  -e PGPASSFILE=/tmp/restore-pgpass \
+  --entrypoint pg_restore backup \
+  --no-owner --no-acl --exit-on-error \
+  -h <isolated-postgres-host> -U <isolated-restore-role> \
+  -d sentinel <restored-dump-path>
+```
+
+Do not connect the restore target to the production network or reuse the
+production PostgreSQL volume. Validate database rows and the artifact directory
+refer to matching artifact keys and SHA-256 digests before treating the restore
+as verified.
 
 Retain the isolated restore evidence (snapshot ID, Restic check output,
 `pg_restore` exit code, table-count checks, and artifact digest checks) with

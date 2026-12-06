@@ -3,10 +3,10 @@
   "Trivy": {
     "Version": "0.77.0"
   },
-  "ReportID": "01a249a7-6124-7d1d-8b97-da8655857570",
-  "CreatedAt": "2026-12-06T04:40:35.876863326Z",
+  "ReportID": "01a249b3-2888-73ab-a892-17bdc3f4a848",
+  "CreatedAt": "2026-12-06T04:53:27.81624273Z",
   "ArtifactID": "sha256:31fbc7bfc307f96062555904e4fd7494676bcd5b799b17e6323534793df4b2b3",
-  "ArtifactName": "/work/sentinel-frontend-rc2.tar",
+  "ArtifactName": "/scan/sentinel-frontend-rc2.tar",
   "ArtifactType": "container_image",
   "Metadata": {
     "Size": 89117184,
@@ -283,7 +283,7 @@
   },
   "Results": [
     {
-      "Target": "/work/sentinel-frontend-rc2.tar (alpine 3.23.4)",
+      "Target": "/scan/sentinel-frontend-rc2.tar (alpine 3.23.4)",
       "Class": "os-pkgs",
       "Type": "alpine",
       "Packages": [

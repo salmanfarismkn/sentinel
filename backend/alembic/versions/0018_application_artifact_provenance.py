@@ -1,6 +1,6 @@
 """Persist cryptographically verified application artifact provenance.
 
-Revision ID: 0018_application_artifact_provenance
+Revision ID: 0018_artifact_provenance
 Revises: 0017_policy_eval_fingerprint
 Create Date: 2026-12-06
 """
@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = "0018_application_artifact_provenance"
+revision: str = "0018_artifact_provenance"
 down_revision: Union[str, None] = "0017_policy_eval_fingerprint"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, None] = None

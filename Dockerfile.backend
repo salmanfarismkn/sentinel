@@ -1,16 +1,36 @@
 ARG PYTHON_IMAGE=python:3.12.16-slim-trixie
 ARG GITLEAKS_VERSION=8.30.1
 
-FROM ${PYTHON_IMAGE} AS gh-build
+FROM golang:1.27.4-trixie AS gh-build
 
-ARG TARGETARCH
 ARG GH_VERSION=2.97.0
-ARG GH_SHA256_AMD64=a2c9b8497e1f85b1ad0dfcb78b5a622e098801b8e461e459e88e1ee12f018112
-ARG GH_SHA256_ARM64=73ea440ecad9c9e284429997ee6f93577bc6f7bc6fba357ef62c53ad8fb641a5
+ARG GH_COMMIT=55dbb4dc6b7edb10b48e3d7fc5bccd32318d1b55
 
-RUN python -c "import hashlib,io,tarfile,urllib.request; arch='${TARGETARCH}'; checksums={'amd64':'${GH_SHA256_AMD64}','arm64':'${GH_SHA256_ARM64}'}; assert arch in checksums, 'Unsupported architecture'; name='gh_${GH_VERSION}_linux_'+arch+'.tar.gz'; data=urllib.request.urlopen('https://github.com/cli/cli/releases/download/v${GH_VERSION}/'+name,timeout=60).read(); assert hashlib.sha256(data).hexdigest()==checksums[arch], 'GitHub CLI checksum mismatch'; archive=tarfile.open(fileobj=io.BytesIO(data),mode='r:gz'); member=archive.extractfile('gh_${GH_VERSION}_linux_'+arch+'/bin/gh'); assert member is not None, 'GitHub CLI binary missing'; open('/usr/local/bin/gh','wb').write(member.read())" \
-    && chmod 0755 /usr/local/bin/gh \
-    && gh version
+RUN git init /src \
+    && git -C /src remote add origin https://github.com/cli/cli.git \
+    && git -C /src fetch --depth 1 origin "${GH_COMMIT}" \
+    && git -C /src checkout --detach FETCH_HEAD
+
+WORKDIR /src
+
+RUN useradd --uid 10002 --create-home ghbuilder \
+    && chown -R ghbuilder:ghbuilder /src \
+    && install -d -o ghbuilder -g ghbuilder /out
+
+USER ghbuilder
+ENV GOPATH=/home/ghbuilder/go \
+    GOCACHE=/home/ghbuilder/.cache/go-build
+
+RUN GOTOOLCHAIN=local go get \
+        golang.org/x/crypto@v0.58.0 \
+        golang.org/x/mod@v0.41.0 \
+        golang.org/x/net@v0.62.0 \
+        golang.org/x/text@v0.43.0 \
+        google.golang.org/grpc@v1.83.2 \
+    && GOTOOLCHAIN=local go mod tidy \
+    && GOTOOLCHAIN=local go test ./... \
+    && GH_VERSION="${GH_VERSION}" GOTOOLCHAIN=local go run script/build.go bin/gh \
+    && install -m 0755 bin/gh /out/gh
 
 FROM golang:1.27.4-trixie AS gitleaks-build
 
@@ -58,7 +78,7 @@ ENV HOME=/home/sentinel
 
 FROM application AS api
 
-COPY --from=gh-build /usr/local/bin/gh /usr/local/bin/gh
+COPY --from=gh-build /out/gh /usr/local/bin/gh
 
 USER sentinel
 EXPOSE 8000
