@@ -35,6 +35,8 @@ class BackupConfig:
     keep_monthly: int = 12
     integrity_check_percent: int = 10
     interval_seconds: int = 86400
+    command_timeout_seconds: int = 14400
+    retry_attempts: int = 3
     allow_local_repository: bool = False
 
     @classmethod
@@ -56,6 +58,10 @@ class BackupConfig:
             keep_monthly=int(os.environ.get("BACKUP_KEEP_MONTHLY", "12")),
             integrity_check_percent=int(os.environ.get("BACKUP_INTEGRITY_CHECK_PERCENT", "10")),
             interval_seconds=int(os.environ.get("BACKUP_INTERVAL_SECONDS", "86400")),
+            command_timeout_seconds=int(
+                os.environ.get("BACKUP_COMMAND_TIMEOUT_SECONDS", "14400")
+            ),
+            retry_attempts=int(os.environ.get("BACKUP_RETRY_ATTEMPTS", "3")),
         )
         config.validate()
         return config
@@ -80,6 +86,8 @@ class BackupConfig:
             ("BACKUP_KEEP_WEEKLY", self.keep_weekly),
             ("BACKUP_KEEP_MONTHLY", self.keep_monthly),
             ("BACKUP_INTERVAL_SECONDS", self.interval_seconds),
+            ("BACKUP_COMMAND_TIMEOUT_SECONDS", self.command_timeout_seconds),
+            ("BACKUP_RETRY_ATTEMPTS", self.retry_attempts),
         ):
             if value < 1:
                 raise BackupError("configuration", f"{name} must be a positive integer")
@@ -117,7 +125,13 @@ class BackupConfig:
         }
 
 
-def _run(command: list[str], *, env: dict[str, str], operation: str) -> str:
+def _run(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    operation: str,
+    timeout_seconds: int,
+) -> str:
     try:
         result = subprocess.run(
             command,
@@ -126,9 +140,13 @@ def _run(command: list[str], *, env: dict[str, str], operation: str) -> str:
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            timeout=timeout_seconds,
         )
     except FileNotFoundError as error:
         raise BackupError(operation, f"Required executable is unavailable: {command[0]}") from error
+    except subprocess.TimeoutExpired as error:
+        LOGGER.error("backup_operation_timed_out", extra={"operation": operation})
+        raise BackupError(operation, f"Backup operation timed out: {operation}") from error
     if result.returncode:
         LOGGER.error(
             "backup_operation_failed",
@@ -194,6 +212,7 @@ def backup(config: BackupConfig) -> dict[str, object]:
             ],
             env=config.postgres_environment(),
             operation="pg_dump",
+            timeout_seconds=config.command_timeout_seconds,
         )
         if not database_dump.is_file():
             raise BackupError("pg_dump", "Database dump was not created")
@@ -225,6 +244,7 @@ def backup(config: BackupConfig) -> dict[str, object]:
             ],
             env=restic_env,
             operation="restic_backup",
+            timeout_seconds=config.command_timeout_seconds,
         )
         check_option = (
             "--read-data"
@@ -235,6 +255,7 @@ def backup(config: BackupConfig) -> dict[str, object]:
             ["restic", "check", check_option],
             env=restic_env,
             operation="restic_integrity_check",
+            timeout_seconds=config.command_timeout_seconds,
         )
         _run(
             [
@@ -252,6 +273,7 @@ def backup(config: BackupConfig) -> dict[str, object]:
             ],
             env=restic_env,
             operation="restic_retention",
+            timeout_seconds=config.command_timeout_seconds,
         )
     finally:
         for path in (database_dump, manifest_path):
@@ -333,11 +355,13 @@ def restore(config: BackupConfig, *, snapshot: str, target: Path) -> dict[str, o
         ["restic", "check", "--read-data"],
         env=config.restic_environment(),
         operation="restic_integrity_check",
+        timeout_seconds=config.command_timeout_seconds,
     )
     _run(
         ["restic", "restore", snapshot, "--target", str(target)],
         env=config.restic_environment(),
         operation="restic_restore",
+        timeout_seconds=config.command_timeout_seconds,
     )
     try:
         manifest = json.loads(_manifest_path(target).read_text(encoding="utf-8"))
@@ -354,10 +378,30 @@ def restore(config: BackupConfig, *, snapshot: str, target: Path) -> dict[str, o
     return result
 
 
+def run_scheduled_backup(config: BackupConfig) -> dict[str, object]:
+    for attempt in range(1, config.retry_attempts + 1):
+        try:
+            return backup(config)
+        except BackupError as error:
+            LOGGER.error(
+                "scheduled_backup_attempt_failed",
+                extra={
+                    "operation": error.operation,
+                    "reason": str(error),
+                    "attempt": attempt,
+                    "max_attempts": config.retry_attempts,
+                },
+            )
+            if attempt == config.retry_attempts:
+                raise
+            time.sleep(min(60 * 2 ** (attempt - 1), 900))
+    raise BackupError("schedule", "Backup retry loop ended unexpectedly")
+
+
 def run_forever(config: BackupConfig) -> None:
     while True:
         try:
-            backup(config)
+            run_scheduled_backup(config)
         except BackupError as error:
             LOGGER.error(
                 "scheduled_backup_failed",
@@ -385,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
                 ["restic", "check", "--read-data"],
                 env=config.restic_environment(),
                 operation="restic_integrity_check",
+                timeout_seconds=config.command_timeout_seconds,
             )
             LOGGER.info("backup_integrity_verified")
         elif arguments == ["init"]:
@@ -392,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
                 ["restic", "init"],
                 env=config.restic_environment(),
                 operation="restic_init",
+                timeout_seconds=config.command_timeout_seconds,
             )
             LOGGER.info("backup_repository_initialized")
         else:

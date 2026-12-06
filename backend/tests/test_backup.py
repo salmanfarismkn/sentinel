@@ -33,8 +33,8 @@ def test_backup_creates_one_snapshot_with_manifest_and_retention(tmp_path: Path,
     monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
     operations: list[tuple[str, list[str]]] = []
 
-    def run(command, *, env, operation):
-        del env
+    def run(command, *, env, operation, timeout_seconds):
+        del env, timeout_seconds
         operations.append((operation, command))
         if operation == "pg_dump":
             Path(command[command.index("--file") + 1]).write_bytes(b"postgres dump")
@@ -59,8 +59,8 @@ def test_backup_failure_is_reported_and_staging_is_removed(tmp_path: Path, monke
     config = _config(tmp_path)
     monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
 
-    def run(command, *, env, operation):
-        del env
+    def run(command, *, env, operation, timeout_seconds):
+        del env, timeout_seconds
         if operation == "pg_dump":
             Path(command[command.index("--file") + 1]).write_bytes(b"dump")
         if operation == "restic_integrity_check":
@@ -125,8 +125,8 @@ def test_restore_checks_dump_and_artifact_hashes_before_reporting_success(
     (staging / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     calls = []
 
-    def run(command, *, env, operation):
-        del command, env
+    def run(command, *, env, operation, timeout_seconds):
+        del command, env, timeout_seconds
         calls.append(operation)
         if operation == "restic_restore":
             shutil.copytree(payload, target, dirs_exist_ok=True)
@@ -169,8 +169,8 @@ def test_restore_rejects_tampered_artifacts(tmp_path: Path, monkeypatch) -> None
         encoding="utf-8",
     )
 
-    def run(command, *, env, operation):
-        del command, env
+    def run(command, *, env, operation, timeout_seconds):
+        del command, env, timeout_seconds
         if operation == "restic_restore":
             shutil.copytree(payload, target, dirs_exist_ok=True)
         return ""
@@ -178,3 +178,40 @@ def test_restore_rejects_tampered_artifacts(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr(cli, "_run", run)
     with pytest.raises(BackupError, match="SBOM artifacts failed integrity"):
         cli.restore(config, snapshot="snapshot-1", target=target)
+
+
+def test_scheduled_backup_retries_with_bounded_backoff(tmp_path: Path, monkeypatch) -> None:
+    config = _config(tmp_path)
+    attempts = 0
+    delays: list[int] = []
+
+    def backup(_config):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise BackupError("restic_backup", "temporary failure")
+        return {"backup_id": "recovered"}
+
+    monkeypatch.setattr(cli, "backup", backup)
+    monkeypatch.setattr(cli.time, "sleep", delays.append)
+
+    assert cli.run_scheduled_backup(config) == {"backup_id": "recovered"}
+    assert attempts == 3
+    assert delays == [60, 120]
+
+
+def test_backup_command_timeout_is_reported_without_cli_output(
+    monkeypatch,
+) -> None:
+    def timed_out(*_args, **_kwargs):
+        raise cli.subprocess.TimeoutExpired("restic", 1, stderr="sensitive output")
+
+    monkeypatch.setattr(cli.subprocess, "run", timed_out)
+    with pytest.raises(BackupError, match="timed out") as error:
+        cli._run(
+            ["restic", "backup"],
+            env={},
+            operation="restic_backup",
+            timeout_seconds=1,
+        )
+    assert "sensitive output" not in str(error.value)

@@ -6,16 +6,19 @@ from pathlib import Path
 from uuid import UUID
 
 from pydantic import SecretStr
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.routes import provenance as provenance_routes
 from app.core.config import Settings
 from app.db.models import (
     ArtifactProvenanceVerification,
+    AuditEvent,
     ScanJob,
     ScanJobState,
     ScanSBOM,
 )
-from app.services.artifact_provenance import verify_artifact_provenance
+from app.services.artifact_provenance import ProvenanceOutcome, verify_artifact_provenance
 from app.services.policy_engine import collect_scan_facts, evaluate_policy
 from app.schemas.policy import PolicyDefinition
 
@@ -191,6 +194,129 @@ def test_wrong_commit_and_malformed_provenance_fail_closed(tmp_path: Path) -> No
     assert result.status == "REJECTED"
     assert result.error_code == "MALFORMED_OR_MISMATCHED_PROVENANCE"
     assert calls[0][calls[0].index("--source-digest") + 1] == "c" * 40
+
+
+def test_provenance_api_persists_result_and_enforces_scan_tenant(
+    client,
+    database_engine,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    email = "provenance-api@example.com"
+    assert client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": "correct-horse-battery-staple"},
+    ).status_code == 201
+    token = client.post(
+        "/api/v1/auth/token",
+        json={"email": email, "password": "correct-horse-battery-staple"},
+    )
+    headers = {"Authorization": f"Bearer {token.json()['access_token']}"}
+    tenant = client.post("/api/v1/tenants", headers=headers, json={"name": "Provenance API"})
+    other_tenant = client.post(
+        "/api/v1/tenants",
+        headers=headers,
+        json={"name": "Other Provenance API"},
+    )
+    tenant_id = UUID(tenant.json()["id"])
+    other_tenant_id = UUID(other_tenant.json()["id"])
+    repository_response = client.post(
+        f"/api/v1/tenants/{tenant_id}/repositories",
+        headers=headers,
+        json={
+            "provider": "github",
+            "external_repository_id": "provenance-api",
+            "full_name": "acme/service",
+            "clone_url": "https://github.com/acme/service.git",
+            "default_branch": "main",
+            "visibility": "private",
+        },
+    )
+    repository_id = UUID(repository_response.json()["id"])
+    now = datetime.now(timezone.utc)
+    with Session(database_engine) as db:
+        job = ScanJob(
+            tenant_id=tenant_id,
+            repository_id=repository_id,
+            commit_sha=COMMIT,
+            branch="main",
+            source_event="push",
+            state=ScanJobState.COMPLETED,
+        )
+        db.add(job)
+        db.flush()
+        sbom = ScanSBOM(
+            tenant_id=tenant_id,
+            repository_id=repository_id,
+            scan_job_id=job.id,
+            commit_sha=COMMIT,
+            generated_at=now,
+            format="CycloneDX",
+            sha256="d" * 64,
+            artifact_key=f"{tenant_id}/{repository_id}/{job.id}/{'d' * 64}.cdx.json",
+            artifact_size_bytes=4,
+            component_count=0,
+            dependency_count=0,
+            tool_name="syft",
+            tool_version="test",
+        )
+        db.add(sbom)
+        db.commit()
+        job_id = job.id
+
+    artifact_path = tmp_path / "sbom.cdx.json"
+    artifact_path.write_bytes(b"sbom")
+    monkeypatch.setattr(
+        provenance_routes,
+        "get_settings",
+        lambda: Settings(
+            provenance_trusted_workflows=[WORKFLOW],
+            github_attestation_verifier_version="2.97.0",
+        ),
+    )
+    monkeypatch.setattr(
+        provenance_routes,
+        "resolve_sbom_artifact",
+        lambda _key: artifact_path,
+    )
+    monkeypatch.setattr(
+        provenance_routes,
+        "verify_artifact_provenance",
+        lambda **_kwargs: ProvenanceOutcome(
+            "VERIFIED",
+            None,
+            PREDICATE,
+            {"certificate": {"subjectAlternativeName": WORKFLOW}},
+        ),
+    )
+
+    response = client.post(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{job_id}/provenance/verify",
+        headers=headers,
+        json={"workflow_identity": WORKFLOW},
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "VERIFIED"
+    history = client.get(
+        f"/api/v1/tenants/{tenant_id}/scan-jobs/{job_id}/provenance",
+        headers=headers,
+    )
+    assert history.status_code == 200
+    assert history.json()["total"] == 1
+    cross_tenant = client.get(
+        f"/api/v1/tenants/{other_tenant_id}/scan-jobs/{job_id}/provenance",
+        headers=headers,
+    )
+    assert cross_tenant.status_code == 404
+    with Session(database_engine) as db:
+        audit_event = db.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "artifact.provenance_verified",
+                AuditEvent.resource_id == str(job_id),
+            )
+        )
+        assert audit_event is not None
+        assert audit_event.actor_user_id is not None
 
 
 def test_provenance_policy_fact_uses_only_latest_persisted_verification(
