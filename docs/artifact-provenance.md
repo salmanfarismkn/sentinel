@@ -43,6 +43,30 @@ Pin the accepted workflow identities in the API environment, for example:
 SENTINEL_PROVENANCE_TRUSTED_WORKFLOWS=["acme/service/.github/workflows/release.yml"]
 ```
 
+The Sentinel release workflow also generates a source-tree CycloneDX SBOM and
+attests that exact file with GitHub build provenance. For Sentinel's own
+source SBOM, the allowlist entry is:
+
+```dotenv
+SENTINEL_PROVENANCE_TRUSTED_WORKFLOWS=["salmanfarismkn/sentinel/.github/workflows/release-artifacts.yml"]
+```
+
+The source SBOM is included in the `release-sboms` workflow artifact. To
+verify it through a Sentinel scan job, submit those exact bytes using the
+repository-scoped CI `scan:submit` credential and matching immutable commit,
+then request provenance verification for the resulting scan job. Do not
+regenerate the SBOM before submission: its bytes and SHA-256 must remain
+identical to the attested subject. The release workflow must complete
+successfully before the attestation is available.
+
+For a non-release verification exercise, the
+`sentinel-provenance-self-test.yml` workflow runs only on pushes to
+`provenance-test/**` branches. It generates and attests a source SBOM without
+building or publishing images. Configure the exact workflow identity
+`salmanfarismkn/sentinel/.github/workflows/sentinel-provenance-self-test.yml`
+in the test Sentinel instance's allowlist only; do not broaden a production
+allowlist for this test.
+
 Configure `SENTINEL_GITHUB_ATTESTATION_TOKEN` as a deployment secret with the
 minimum GitHub permissions needed to read the repository and attestations.
 The verifier subprocess uses this token or a deliberately provisioned GitHub
