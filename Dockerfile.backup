@@ -70,7 +70,10 @@ COPY backup/backup-entrypoint.sh /usr/local/bin/sentinel-backup
 
 RUN groupadd --gid 10001 sentinel \
     && useradd --uid 10001 --gid sentinel --create-home --home-dir /home/sentinel sentinel \
-    && mkdir -p /var/lib/sentinel/artifacts /tmp/sentinel-backup-staging \
+    && mkdir -p \
+        /var/lib/sentinel/artifacts \
+        /var/lib/sentinel/backup-state \
+        /tmp/sentinel-backup-staging \
     && chown -R sentinel:sentinel /var/lib/sentinel /home/sentinel /tmp/sentinel-backup-staging \
     && chmod 0755 /usr/local/bin/sentinel-backup
 

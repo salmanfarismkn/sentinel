@@ -17,8 +17,24 @@ repositories are rejected by the production configuration.
    password makes the encrypted snapshots unrecoverable.
 3. Create `/etc/sentinel/backup/aws-credentials` in AWS shared-credentials
    format, using the dedicated backup identity. Create
-   `/etc/sentinel/backup/pgpass` for the backup database role. Restrict all
-   three files to the deployment operator (`chmod 600`).
+   `/etc/sentinel/backup/pgpass` for the backup database role. The production
+   backup process runs as UID/GID 10001. For Linux file-backed Compose secrets,
+   set the host files to owner UID 10001 and mode 0600; Compose's local file
+   secret source is a bind mount and does not remap file ownership. For example,
+   after securely creating the files:
+
+   ```sh
+   chown 10001:10001 /etc/sentinel/backup/restic-password \
+     /etc/sentinel/backup/aws-credentials /etc/sentinel/backup/pgpass
+   chmod 600 /etc/sentinel/backup/restic-password \
+     /etc/sentinel/backup/aws-credentials /etc/sentinel/backup/pgpass
+   ```
+
+   This keeps credentials unreadable to group and other users while allowing
+   the unprivileged backup UID to read them. The entrypoint checks access by
+   secret name without printing contents, then copies the three files to
+   private `/tmp` files with mode 0600. Validate these permissions in the
+   target Linux/Docker environment before enabling backups.
 4. Create `.env.backup.production` from
    `.env.backup.production.example`. Set the remote repository, database URL,
    retention, integrity sampling, and absolute secret file paths. Keep this
@@ -74,8 +90,19 @@ tagged `sentinel`, after backup and integrity-check commands succeed:
 - `BACKUP_KEEP_WEEKLY` (default 4)
 - `BACKUP_KEEP_MONTHLY` (default 12)
 - `BACKUP_INTEGRITY_CHECK_PERCENT` (1-100; 100 reads all data)
+- `BACKUP_HEALTH_GRACE_SECONDS` (default 3,600)
+- `BACKUP_STATUS_FILE` (default `/var/lib/sentinel/backup-state/status.json`)
 - `BACKUP_COMMAND_TIMEOUT_SECONDS` (default 14,400 seconds)
 - `BACKUP_RETRY_ATTEMPTS` (default 3 per scheduled run)
+
+Before each backup, preflight validates configuration and secret readability,
+checks that Restic is installed and the staging/status directories are
+writable, authenticates to the configured Restic repository by listing
+snapshots, and runs an authenticated `SELECT 1` against PostgreSQL. Failures
+are reported with an operation and category (`configuration`,
+`authentication`, `connectivity`, or `execution`); command output and secret
+contents are not logged. `preflight` runs the same checks without writing a
+backup.
 
 Inspect status without printing credentials:
 
@@ -90,9 +117,28 @@ docker compose \
   --env-file .env.backup.production \
   -f compose.yaml -f compose.production.yaml exec backup \
   python -m app.backup.cli verify
+
+docker compose \
+  --env-file .env.production \
+  --env-file .env.backup.production \
+  -f compose.yaml -f compose.production.yaml exec backup \
+  python -m app.backup.cli status
 ```
 
-The scheduled service emits structured success/failure events. A non-zero
+The status command reports the last successful timestamp, last backup ID,
+actual Restic snapshot ID, consecutive failures, and whether the last run
+missed its schedule. These values are written atomically to the persistent
+`backup_state` volume. The backup container's health check becomes unhealthy
+before the first successful backup, after a failed attempt, after a stale
+in-progress attempt, or when the last success exceeds the configured interval
+plus grace period. Monitor Docker health and backup logs to alert operators;
+Compose health status alone does not deliver an alert.
+
+Each successful Restic snapshot contains the Sentinel backup ID in its
+manifest and a `sentinel-backup-id:<id>` Restic tag. The success status/log
+records both this ID and Restic's actual full snapshot ID. Use the Restic
+snapshot ID with the restore command; do not substitute the Sentinel backup ID.
+A non-zero
 `pg_dump`, Restic backup, integrity-check, or retention result is reported as a
 failed backup; it does not report success or silently continue the same
 operation. The container uses an 8 GiB private tmpfs for the transient database
@@ -155,6 +201,10 @@ exit alone is not proof of recoverability.
 - Restic protects confidentiality and integrity of stored snapshots, but the
   backup credential files, password manager, and object-store account must be
   protected independently.
+- The operational status volume is local to the Docker host. It helps expose
+  last success and failure streaks while that host is available; remote Restic
+  snapshots and their embedded manifests/tags remain the recovery source if
+  the host is lost.
 - The database dump and SBOMs are logically consistent at each file's capture
   point. The dump is taken before the immutable artifact tree is read. A restore
   validates that all manifest-listed artifacts are present and unchanged;
