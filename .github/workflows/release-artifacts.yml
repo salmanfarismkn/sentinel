@@ -191,6 +191,15 @@ jobs:
           syft-version: v1.57.2
           upload-artifact: false
           upload-release-assets: false
+      - name: Generate Sentinel source CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/sentinel-source.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
       - name: Upload release SBOMs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -198,6 +207,26 @@ jobs:
           path: ${{ runner.temp }}/release-sboms/*.cdx.json
           if-no-files-found: error
           retention-days: 90
+
+  attest-source-sbom:
+    name: Attest Sentinel source SBOM
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download generated SBOMs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+      - name: Attest Sentinel source SBOM
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-sboms/sentinel-source.cdx.json
 
   signing:
     name: Artifact signing and provenance

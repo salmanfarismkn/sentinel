@@ -1,0 +1,10 @@
+services:
+  backup-test:
+    networks:
+      - backup-test
+      - backup-test-egress
+
+networks:
+  backup-test-egress:
+    driver: bridge
+    internal: false

@@ -193,12 +193,14 @@ services:
       BACKUP_ARTIFACT_DIR: /var/lib/sentinel/artifacts
       RESTIC_PASSWORD_FILE: /tmp/restic-password
       PGPASSFILE: /tmp/pgpass
-      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/backend_credentials
+      AWS_SHARED_CREDENTIALS_FILE: /tmp/aws-credentials
+      BACKUP_STATUS_FILE: /var/lib/sentinel/backup-state/status.json
     depends_on:
       postgres:
         condition: service_healthy
     volumes: !override
       - sbom_artifacts:/var/lib/sentinel/artifacts:ro
+      - backup_state:/var/lib/sentinel/backup-state
     secrets:
       - restic_password
       - pgpass
@@ -215,6 +217,12 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=8g,mode=1777
     stop_grace_period: 5m
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.backup.cli", "health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 2m
     networks:
       - data
 
@@ -255,6 +263,7 @@ networks:
     internal: true
 
 volumes:
+  backup_state:
 
 secrets:
   restic_password:

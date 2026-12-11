@@ -193,3 +193,4 @@ volumes:
   frontend_node_modules:
   sbom_artifacts:
   grype_cache:
+  backup_state:
