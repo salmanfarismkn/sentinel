@@ -1,0 +1,93 @@
+services:
+  postgres-test:
+    image: postgres:16.16-alpine
+    pull_policy: never
+    restart: "no"
+    environment:
+      POSTGRES_DB: sentinel_backup_test
+      POSTGRES_USER: sentinel_backup_test
+      POSTGRES_PASSWORD_FILE: /run/secrets/test_postgres_password
+    secrets:
+      - test_postgres_password
+    volumes:
+      - type: bind
+        source: ./backup/test-fixtures/init.sql
+        target: /docker-entrypoint-initdb.d/10-sentinel-backup-test.sql
+        read_only: true
+    tmpfs:
+      - /var/lib/postgresql/data:rw,noexec,nosuid,size=256m
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\"",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - backup-test
+
+  backup-test:
+    image: sentinel-backup:rc7
+    pull_policy: never
+    restart: "no"
+    user: "10001:10001"
+    entrypoint: ["/bin/sh", "/opt/backup-test-entrypoint.sh"]
+    command: ["status"]
+    environment:
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?Set a dedicated test repository in .env.backup.test}
+      AWS_REGION: ${AWS_REGION:?Set the test bucket region in .env.backup.test}
+      BACKUP_DATABASE_URL: postgresql://sentinel_backup_test@postgres-test:5432/sentinel_backup_test
+      RESTIC_PASSWORD_FILE: /tmp/restic-password
+      PGPASSFILE: /tmp/pgpass
+      AWS_SHARED_CREDENTIALS_FILE: /tmp/aws-credentials
+      BACKUP_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      BACKUP_STATUS_FILE: /tmp/backup-state/status.json
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ./backend/app
+        target: /app/app
+        read_only: true
+      - type: bind
+        source: ./backup/backup-entrypoint.sh
+        target: /opt/backup-test-entrypoint.sh
+        read_only: true
+      - type: bind
+        source: ./backup/test-fixtures/probe.sh
+        target: /opt/backup-test-probe.sh
+        read_only: true
+      - type: bind
+        source: ./backup/test-fixtures/artifacts
+        target: /var/lib/sentinel/artifacts
+        read_only: true
+    secrets:
+      - restic_password
+      - pgpass
+      - backend_credentials
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    networks:
+      - backup-test
+
+networks:
+  backup-test:
+    internal: true
+
+secrets:
+  test_postgres_password:
+    file: ${BACKUP_TEST_POSTGRES_PASSWORD_FILE:?Set a disposable test DB password file}
+  restic_password:
+    file: ${RESTIC_PASSWORD_SECRET_FILE:?Set the Restic password file}
+  pgpass:
+    file: ${BACKUP_PGPASS_SECRET_FILE:?Set the test pgpass file}
+  backend_credentials:
+    file: ${BACKUP_BACKEND_CREDENTIALS_FILE:?Set the B2 credentials file}
