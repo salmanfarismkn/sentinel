@@ -59,6 +59,7 @@ def test_backup_creates_one_snapshot_with_manifest_and_retention(tmp_path: Path,
 
     assert result["artifact_count"] == 1
     assert result["restic_snapshot_id"] == "a" * 64
+    assert result["retention_executed"] is True
     assert [operation for operation, _ in operations] == [
         "restic_preflight",
         "postgres_preflight",
@@ -76,6 +77,100 @@ def test_backup_creates_one_snapshot_with_manifest_and_retention(tmp_path: Path,
     assert status_data["last_attempt_state"] == "succeeded"
     assert status_data["last_restic_snapshot_id"] == "a" * 64
     assert status_data["last_backup_id"] == result["backup_id"]
+    assert status_data["last_retention_executed"] is True
+    assert status_data["last_attempt_retention_executed"] is True
+
+
+def test_backup_can_skip_retention_without_invoking_forget_or_prune(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = replace(_config(tmp_path), retention_enabled=False)
+    monkeypatch.setattr(cli, "STAGING_DIRECTORY", tmp_path / "private-staging")
+    commands: list[list[str]] = []
+
+    def run(command, *, env, operation, timeout_seconds):
+        del env, timeout_seconds
+        commands.append(command)
+        if operation == "pg_dump":
+            Path(command[command.index("--file") + 1]).write_bytes(b"postgres dump")
+        if operation == "restic_preflight":
+            return "[]"
+        if operation == "postgres_preflight":
+            return "1\n"
+        if operation == "restic_backup":
+            return json.dumps(
+                {"message_type": "summary", "snapshot_id": "f" * 64}
+            )
+        return ""
+
+    monkeypatch.setattr(cli, "_run", run)
+    monkeypatch.setattr(cli.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/restic")
+    result = cli.backup(config)
+
+    assert result["retention_executed"] is False
+    assert all(
+        command[0:2] != ["restic", "forget"]
+        and "prune" not in command
+        for command in commands
+    )
+    status_data = json.loads(config.status_file.read_text(encoding="utf-8"))
+    assert status_data["last_retention_executed"] is False
+    assert status_data["last_attempt_retention_executed"] is False
+
+
+def test_retention_configuration_defaults_to_enabled_and_rejects_invalid_values(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    required_settings = {
+        "RESTIC_REPOSITORY": "s3:https://example.invalid/bucket/test",
+        "RESTIC_PASSWORD_FILE": str(tmp_path / "restic-password"),
+        "BACKUP_DATABASE_URL": "postgresql://sentinel_backup@localhost:5432/sentinel",
+        "PGPASSFILE": str(tmp_path / "pgpass"),
+        "BACKUP_ARTIFACT_DIR": str(artifacts),
+    }
+    for name, value in required_settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("BACKUP_RETENTION_ENABLED", raising=False)
+
+    assert BackupConfig.from_env(validate=False).retention_enabled is True
+
+    monkeypatch.setenv("BACKUP_RETENTION_ENABLED", "sometimes")
+    with pytest.raises(BackupError, match="must be 'true' or 'false'"):
+        BackupConfig.from_env(validate=False)
+
+
+def test_backup_cli_reports_retention_execution(tmp_path: Path, monkeypatch, capsys) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setattr(
+        BackupConfig,
+        "from_env",
+        lambda *, validate: config,
+    )
+    expected_report = {
+        "backup_id": "test-backup",
+        "retention_executed": False,
+    }
+    monkeypatch.setattr(cli, "backup", lambda _config: expected_report)
+
+    assert cli.main(["backup"]) == 0
+    assert json.loads(capsys.readouterr().out) == expected_report
+
+
+def test_isolated_test_mode_rejects_database_urls_outside_fixture_database(
+    tmp_path: Path,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        isolated_test_mode=True,
+        database_url="postgresql://sentinel_backup_test@production-db:5432/sentinel_backup_test",
+    )
+
+    with pytest.raises(BackupError, match="disposable postgres-test database"):
+        config.validate()
 
 
 def test_backup_failure_is_reported_and_staging_is_removed(tmp_path: Path, monkeypatch) -> None:
@@ -281,7 +376,11 @@ def test_backup_command_timeout_is_reported_without_cli_output(
     monkeypatch,
 ) -> None:
     def timed_out(*_args, **_kwargs):
-        raise cli.subprocess.TimeoutExpired("restic", 1, stderr="sensitive output")
+        raise cli.subprocess.TimeoutExpired(
+            "restic",
+            1,
+            stderr="Authorization: Bearer private-token",
+        )
 
     monkeypatch.setattr(cli.subprocess, "run", timed_out)
     with pytest.raises(BackupError, match="timed out") as error:
@@ -291,7 +390,9 @@ def test_backup_command_timeout_is_reported_without_cli_output(
             operation="restic_backup",
             timeout_seconds=1,
         )
-    assert "sensitive output" not in str(error.value)
+    assert error.value.category == "timeout"
+    assert "Authorization: [REDACTED]" in str(error.value)
+    assert "private-token" not in str(error.value)
 
 
 def test_secret_files_must_be_owned_by_current_uid_and_private(tmp_path: Path) -> None:
@@ -347,18 +448,19 @@ def test_preflight_reports_missing_restic_without_running_commands(
 @pytest.mark.parametrize(
     ("stderr", "expected_category"),
     [
-        ("AccessDenied: request rejected", "authentication"),
+        ("InvalidAccessKeyId: invalid access key", "authentication"),
+        ("AccessDenied: request rejected", "authorization"),
+        ("repository does not exist", "repository"),
         ("dial tcp: connection refused", "connectivity"),
+        ("unexpected Restic failure", "execution"),
     ],
 )
-def test_preflight_classifies_remote_failures_without_logging_output(
-    tmp_path: Path,
+def test_restic_failures_are_classified_with_safe_diagnostics(
     monkeypatch,
+    caplog,
     stderr: str,
     expected_category: str,
 ) -> None:
-    config = _config(tmp_path)
-    monkeypatch.setattr(cli.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/restic")
     monkeypatch.setattr(
         cli.subprocess,
         "run",
@@ -369,11 +471,61 @@ def test_preflight_classifies_remote_failures_without_logging_output(
             stderr,
         ),
     )
+    caplog.set_level("ERROR", logger="sentinel.backup")
     with pytest.raises(BackupError) as error:
-        cli.preflight(config)
+        cli._run(
+            ["restic", "init"],
+            env={},
+            operation="restic_init",
+            timeout_seconds=10,
+        )
 
     assert error.value.category == expected_category
-    assert stderr not in str(error.value)
+    assert stderr in str(error.value)
+    assert any("exit_code=1" in record.message for record in caplog.records)
+
+
+def test_restic_diagnostics_redact_credentials_and_signed_query_values(
+    monkeypatch,
+    caplog,
+) -> None:
+    stderr = (
+        "AccessDenied: request rejected\n"
+        "Authorization: Bearer private-token\n"
+        "GET /?X-Amz-Signature=private-signature"
+        "&X-Amz-Credential=private-credential"
+    )
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda command, **_kwargs: cli.subprocess.CompletedProcess(
+            command,
+            1,
+            "",
+            stderr,
+        ),
+    )
+    caplog.set_level("ERROR", logger="sentinel.backup")
+
+    with pytest.raises(BackupError) as error:
+        cli._run(
+            ["restic", "init"],
+            env={},
+            operation="restic_init",
+            timeout_seconds=10,
+        )
+
+    output = " ".join(
+        [str(error.value), *(record.getMessage() for record in caplog.records)]
+    )
+    assert error.value.category == "authorization"
+    assert "AccessDenied" in output
+    for secret in (
+        "private-token",
+        "private-signature",
+        "private-credential",
+    ):
+        assert secret not in output
 
 
 def test_backup_status_detects_failure_streak_and_missed_schedule(tmp_path: Path) -> None:
@@ -482,15 +634,15 @@ def test_scheduler_persists_failed_attempt_and_emits_actionable_log(
         cli.run_scheduled_backup(config)
 
     status_data = json.loads(config.status_file.read_text(encoding="utf-8"))
-    assert error.value.category == "authentication"
+    assert error.value.category == "authorization"
     assert status_data["last_attempt_state"] == "failed"
     assert status_data["consecutive_failures"] == 1
-    assert status_data["last_failure"]["category"] == "authentication"
+    assert status_data["last_failure"]["category"] == "authorization"
     failure_logs = [
         record
         for record in caplog.records
         if record.message == "scheduled_backup_attempt_failed"
     ]
     assert len(failure_logs) == 1
-    assert failure_logs[0].category == "authentication"
+    assert failure_logs[0].category == "authorization"
     assert "AccessDenied" not in failure_logs[0].getMessage()

@@ -15,3 +15,4 @@ frontend/dist/
 reports/*.tar*
 *reports/*.tar.gz
 reports/*.zip
+secrets/*

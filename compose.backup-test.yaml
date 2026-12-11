@@ -38,7 +38,9 @@ services:
     environment:
       RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?Set a dedicated test repository in .env.backup.test}
       AWS_REGION: ${AWS_REGION:?Set the test bucket region in .env.backup.test}
-      BACKUP_DATABASE_URL: postgresql://sentinel_backup_test@postgres-test:5432/sentinel_backup_test
+      BACKUP_DATABASE_URL: ${BACKUP_DATABASE_URL:?Set the disposable postgres-test URL in .env.backup.test}
+      BACKUP_ISOLATED_TEST_MODE: "true"
+      BACKUP_RETENTION_ENABLED: "false"
       RESTIC_PASSWORD_FILE: /tmp/restic-password
       PGPASSFILE: /tmp/pgpass
       AWS_SHARED_CREDENTIALS_FILE: /tmp/aws-credentials

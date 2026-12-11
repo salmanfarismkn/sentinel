@@ -44,6 +44,8 @@ class BackupConfig:
     health_grace_seconds: int = 3600
     command_timeout_seconds: int = 14400
     retry_attempts: int = 3
+    retention_enabled: bool = True
+    isolated_test_mode: bool = False
     allow_local_repository: bool = False
     status_file: Path = DEFAULT_STATUS_FILE
 
@@ -69,6 +71,21 @@ class BackupConfig:
                     category="configuration",
                 ) from error
 
+        def boolean(name: str, default: bool) -> bool:
+            value = os.environ.get(name)
+            if value is None:
+                return default
+            normalized = value.strip().lower()
+            if normalized == "true":
+                return True
+            if normalized == "false":
+                return False
+            raise BackupError(
+                "configuration",
+                f"{name} must be 'true' or 'false'",
+                category="configuration",
+            )
+
         config = cls(
             repository=required("RESTIC_REPOSITORY"),
             restic_password_file=Path(required("RESTIC_PASSWORD_FILE")),
@@ -83,6 +100,8 @@ class BackupConfig:
             health_grace_seconds=integer("BACKUP_HEALTH_GRACE_SECONDS", "3600"),
             command_timeout_seconds=integer("BACKUP_COMMAND_TIMEOUT_SECONDS", "14400"),
             retry_attempts=integer("BACKUP_RETRY_ATTEMPTS", "3"),
+            retention_enabled=boolean("BACKUP_RETENTION_ENABLED", True),
+            isolated_test_mode=boolean("BACKUP_ISOLATED_TEST_MODE", False),
             status_file=Path(
                 os.environ.get("BACKUP_STATUS_FILE", str(DEFAULT_STATUS_FILE))
             ),
@@ -120,6 +139,22 @@ class BackupConfig:
                 "BACKUP_DATABASE_URL must be a PostgreSQL URL without an embedded password",
                 category="configuration",
             )
+        if self.isolated_test_mode:
+            try:
+                test_database_port = parsed_database_url.port
+            except ValueError:
+                test_database_port = None
+            if (
+                parsed_database_url.hostname != "postgres-test"
+                or parsed_database_url.username != "sentinel_backup_test"
+                or parsed_database_url.path != "/sentinel_backup_test"
+                or test_database_port != 5432
+            ):
+                raise BackupError(
+                    "configuration",
+                    "Isolated backup test database URL must target the disposable postgres-test database",
+                    category="configuration",
+                )
         for name, value in (
             ("BACKUP_KEEP_DAILY", self.keep_daily),
             ("BACKUP_KEEP_WEEKLY", self.keep_weekly),
@@ -228,19 +263,26 @@ def _error_category(operation: str, output: str) -> str:
             "wrong password",
             "password is incorrect",
             "authentication failed",
-            "access denied",
-            "accessdenied",
             "unauthorized",
             "invalid access key",
             "invalidaccesskeyid",
             "signaturedoesnotmatch",
             "http status code 401",
-            "http status code 403",
             "status code: 401",
-            "status code: 403",
         )
     ):
         return "authentication"
+    if any(
+        marker in message
+        for marker in (
+            "access denied",
+            "accessdenied",
+            "forbidden",
+            "http status code 403",
+            "status code: 403",
+        )
+    ):
+        return "authorization"
     if any(
         marker in message
         for marker in (
@@ -249,10 +291,12 @@ def _error_category(operation: str, output: str) -> str:
             "unable to open config file",
             "not a restic repository",
             "invalid repository",
+            "repository not found",
+            "specified key does not exist",
             "no such file or directory",
         )
     ):
-        return "configuration"
+        return "repository"
     if operation.endswith("_preflight") or any(
         marker in message
         for marker in (
@@ -269,6 +313,40 @@ def _error_category(operation: str, output: str) -> str:
     ):
         return "connectivity"
     return "execution"
+
+
+def _sanitize_restic_diagnostic(output: str | bytes | None) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    sanitized = re.sub(
+        r"(?i)(authorization\s*:\s*)[^\r\n]*",
+        r"\1[REDACTED]",
+        output,
+    )
+    sanitized = re.sub(
+        r"(?i)([?&](?:x-amz-credential|x-amz-signature|x-amz-security-token|"
+        r"awsaccesskeyid|signature|token|password|secret|credential)=)[^&\s]+",
+        r"\1[REDACTED]",
+        sanitized,
+    )
+    sanitized = re.sub(
+        r"(?i)\b((?:aws[_ -]?)?secret[_ -]?access[_ -]?key|"
+        r"access[_ -]?key(?:[_ -]?id)?|x-amz-security-token|"
+        r"x-amz-credential|x-amz-signature|password|token|secret|credential)"
+        r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1\2[REDACTED]",
+        sanitized,
+    )
+    sanitized = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED]", sanitized)
+    sanitized = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", sanitized)
+    sanitized = re.sub(
+        r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@",
+        r"\1[REDACTED]@",
+        sanitized,
+    )
+    return " ".join(sanitized.split())[:500]
 
 
 def _run(
@@ -295,29 +373,42 @@ def _run(
             category="configuration",
         ) from error
     except subprocess.TimeoutExpired as error:
-        category = "connectivity" if operation.endswith("_preflight") else "execution"
+        category = "timeout"
+        diagnostic = _sanitize_restic_diagnostic(error.stderr or error.output)
+        reason = f"Backup operation timed out: {operation}"
+        if diagnostic:
+            reason = f"{reason}: {diagnostic}"
         LOGGER.error(
-            "backup_operation_timed_out",
-            extra={"operation": operation, "category": category},
+            "backup_operation_timed_out operation=%s category=%s timeout_seconds=%s detail=%s",
+            operation,
+            category,
+            timeout_seconds,
+            diagnostic or "no safe diagnostic details",
         )
         raise BackupError(
             operation,
-            f"Backup operation timed out: {operation}",
+            reason,
             category=category,
         ) from error
     if result.returncode:
         category = _error_category(operation, f"{result.stdout}\n{result.stderr}")
+        diagnostic = _sanitize_restic_diagnostic(result.stderr or result.stdout)
+        reason = (
+            f"Backup operation failed: {operation} "
+            f"(exit code {result.returncode})"
+        )
+        if diagnostic:
+            reason = f"{reason}: {diagnostic}"
         LOGGER.error(
-            "backup_operation_failed",
-            extra={
-                "operation": operation,
-                "exit_code": result.returncode,
-                "category": category,
-            },
+            "backup_operation_failed operation=%s exit_code=%s category=%s detail=%s",
+            operation,
+            result.returncode,
+            category,
+            diagnostic or "no safe diagnostic details",
         )
         raise BackupError(
             operation,
-            f"Backup operation failed: {operation}",
+            reason,
             category=category,
         )
     return result.stdout
@@ -421,9 +512,11 @@ def _read_status(config: BackupConfig) -> dict[str, object]:
             "last_attempt_finished_at": None,
             "last_attempt_backup_id": None,
             "last_attempt_restic_snapshot_id": None,
+            "last_attempt_retention_executed": None,
             "last_success_at": None,
             "last_backup_id": None,
             "last_restic_snapshot_id": None,
+            "last_retention_executed": None,
             "consecutive_failures": 0,
             "last_failure": None,
         }
@@ -476,6 +569,7 @@ def _record_attempt_started(config: BackupConfig) -> None:
     status_data["last_attempt_started_at"] = datetime.now(timezone.utc).isoformat()
     status_data["last_attempt_backup_id"] = None
     status_data["last_attempt_restic_snapshot_id"] = None
+    status_data["last_attempt_retention_executed"] = None
     _write_status(config, status_data)
 
 
@@ -501,6 +595,9 @@ def _record_failure(config: BackupConfig, error: BackupError) -> None:
         "category": error.category,
         "reason": str(error),
     }
+    status_data["last_attempt_retention_executed"] = (
+        error.operation == "restic_retention"
+    )
     _write_status(config, status_data)
 
 
@@ -516,6 +613,8 @@ def _record_success(config: BackupConfig, summary: dict[str, object]) -> None:
             "last_success_at": completed_at,
             "last_backup_id": summary["backup_id"],
             "last_restic_snapshot_id": summary["restic_snapshot_id"],
+            "last_retention_executed": summary["retention_executed"],
+            "last_attempt_retention_executed": summary["retention_executed"],
             "consecutive_failures": 0,
             "last_failure": None,
         }
@@ -653,7 +752,11 @@ def backup(config: BackupConfig) -> dict[str, object]:
                 },
             )
         raise
-    LOGGER.info("backup_completed", extra=summary)
+    LOGGER.info(
+        "backup_completed retention_executed=%s",
+        summary["retention_executed"],
+        extra=summary,
+    )
     return summary
 
 
@@ -751,24 +854,25 @@ def _create_backup(config: BackupConfig) -> dict[str, object]:
             operation="restic_integrity_check",
             timeout_seconds=config.command_timeout_seconds,
         )
-        _run(
-            [
-                "restic",
-                "forget",
-                "--tag",
-                "sentinel",
-                "--keep-daily",
-                str(config.keep_daily),
-                "--keep-weekly",
-                str(config.keep_weekly),
-                "--keep-monthly",
-                str(config.keep_monthly),
-                "--prune",
-            ],
-            env=restic_env,
-            operation="restic_retention",
-            timeout_seconds=config.command_timeout_seconds,
-        )
+        if config.retention_enabled:
+            _run(
+                [
+                    "restic",
+                    "forget",
+                    "--tag",
+                    "sentinel",
+                    "--keep-daily",
+                    str(config.keep_daily),
+                    "--keep-weekly",
+                    str(config.keep_weekly),
+                    "--keep-monthly",
+                    str(config.keep_monthly),
+                    "--prune",
+                ],
+                env=restic_env,
+                operation="restic_retention",
+                timeout_seconds=config.command_timeout_seconds,
+            )
     finally:
         for path in (database_dump, manifest_path):
             try:
@@ -781,6 +885,7 @@ def _create_backup(config: BackupConfig) -> dict[str, object]:
         "artifact_count": len(manifest["artifacts"]),
         "database_size_bytes": manifest["database_dump"]["size"],
         "restic_snapshot_id": restic_snapshot_id,
+        "retention_executed": config.retention_enabled,
     }
     return summary
 
@@ -919,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = BackupConfig.from_env(validate=False)
         if arguments == ["backup"]:
-            backup(config)
+            print(json.dumps(backup(config), sort_keys=True))
         elif arguments == ["schedule"]:
             run_forever(config)
         elif arguments == ["preflight"]:

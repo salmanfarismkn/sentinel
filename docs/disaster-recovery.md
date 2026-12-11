@@ -144,6 +144,10 @@ The backup service runs a backup immediately, then repeats every
 after a successful backup by default. Retention is applied only to snapshots
 tagged `sentinel`, after backup and integrity-check commands succeed:
 
+- `BACKUP_RETENTION_ENABLED` (`true` by default; accepts only `true` or
+  `false`). Keep it enabled for production and scheduled backups. If absent,
+  retention remains enabled. When a backup completes, its JSON report and
+  status record include `retention_executed`.
 - `BACKUP_KEEP_DAILY` (default 7)
 - `BACKUP_KEEP_WEEKLY` (default 4)
 - `BACKUP_KEEP_MONTHLY` (default 12)
@@ -279,6 +283,45 @@ The password in that entry must match the file referenced by
 Restic password, or B2 credentials. The backup service mounts only its Restic
 password, pgpass, and B2 credentials; the PostgreSQL service mounts only the
 disposable database password.
+
+The test environment file contains paths and non-secret settings only. Use
+these entries and formats; do not put credential contents in the file:
+
+```dotenv
+RESTIC_REPOSITORY=s3:https://<bucket-region-s3-endpoint>/<bucket-name>/<dedicated-test-prefix>
+AWS_REGION=<bucket-region>
+BACKUP_DATABASE_URL=postgresql://sentinel_backup_test@postgres-test:5432/sentinel_backup_test
+RESTIC_PASSWORD_SECRET_FILE=<absolute-host-path-to-test-Restic-password-file>
+BACKUP_PGPASS_SECRET_FILE=<absolute-host-path-to-test-pgpass-file>
+BACKUP_BACKEND_CREDENTIALS_FILE=<absolute-host-path-to-test-AWS-credentials-file>
+BACKUP_TEST_POSTGRES_PASSWORD_FILE=<absolute-host-path-to-disposable-PostgreSQL-password-file>
+```
+
+For B2, use the bucket's S3 endpoint and matching region in the repository URL
+and `AWS_REGION`. The credentials file must use an `[default]` profile and
+remain a host-side secret file readable by the Compose secret mechanism; do not
+make it world-readable. `BACKUP_DATABASE_URL` is intentionally constrained in
+isolated test mode to the exact disposable `postgres-test` host, database,
+user, and port. The test service explicitly sets
+`BACKUP_RETENTION_ENABLED=false`; its report must show
+`"retention_executed": false`. Normal production configuration defaults to
+retention enabled.
+
+The base test Compose configuration is internal-only and cannot reach B2. The
+separate `compose.backup-test.egress.yaml` overlay is an explicit opt-in that
+adds a non-internal bridge network only to `backup-test`; `postgres-test`
+remains attached solely to the internal test network. It does not add
+production services or secrets, change the default `status` command, or enable
+scheduled execution. Review the merged configuration before using the overlay:
+
+```sh
+docker compose --project-name sentinel-backup-test \
+  --env-file .env.backup.test \
+  -f compose.backup-test.yaml -f compose.backup-test.egress.yaml config
+```
+
+The overlay only enables network access; it does not itself run Restic or
+authorize a remote operation. Use the base file alone for local checks below.
 
 After creating the test-only secret files and filling the ignored
 `.env.backup.test`, run only the local checks below:
