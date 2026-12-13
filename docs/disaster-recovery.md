@@ -77,8 +77,11 @@ implementation; compose their values into `RESTIC_REPOSITORY` and
 `AWS_REGION` instead.
 
 `AWS_REGION` should contain the bucket's region identifier. The backup code
-forwards `AWS_REGION` (or `AWS_DEFAULT_REGION`) to Restic. Set one explicitly
-for B2 rather than relying on a machine-wide AWS default.
+forwards both `AWS_REGION` and `AWS_DEFAULT_REGION` when set. The isolated
+backup-test Compose service sets `AWS_DEFAULT_REGION` from the same
+`AWS_REGION` value so Restic receives the bucket's signing region. Use the
+region verified in the Backblaze bucket details rather than relying on a
+machine-wide AWS default.
 
 ### Database URL and Compose environment
 
