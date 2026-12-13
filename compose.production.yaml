@@ -191,12 +191,19 @@ services:
         required: true
     environment:
       BACKUP_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      AWS_DEFAULT_REGION: ${AWS_REGION:?Set AWS_REGION in .env.backup.production}
+      BACKUP_EGRESS_ALLOWED_HOST: ${BACKUP_EGRESS_ALLOWED_HOST:?Set the B2 S3 endpoint host in .env.backup.production}
+      HOME: /tmp
+      HTTPS_PROXY: http://backup-egress-proxy:3128
       RESTIC_PASSWORD_FILE: /tmp/restic-password
       PGPASSFILE: /tmp/pgpass
+      RESTIC_CACHE_DIR: /tmp/restic-cache
       AWS_SHARED_CREDENTIALS_FILE: /tmp/aws-credentials
       BACKUP_STATUS_FILE: /var/lib/sentinel/backup-state/status.json
     depends_on:
       postgres:
+        condition: service_healthy
+      backup-egress-proxy:
         condition: service_healthy
     volumes: !override
       - sbom_artifacts:/var/lib/sentinel/artifacts:ro
@@ -225,6 +232,39 @@ services:
       start_period: 2m
     networks:
       - data
+      - backup-egress
+
+  backup-egress-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    entrypoint: ["python", "-m", "app.backup.egress_proxy"]
+    command: []
+    environment:
+      BACKUP_EGRESS_ALLOWED_HOST: ${BACKUP_EGRESS_ALLOWED_HOST:?Set the B2 S3 endpoint host in .env.backup.production}
+      BACKUP_EGRESS_PROXY_PORT: "3128"
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?Set RESTIC_REPOSITORY in .env.backup.production}
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.backup.egress_proxy", "--health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      backup-egress: {}
+      backup-egress-public:
+        gw_priority: 1
 
   frontend:
     build:
@@ -261,6 +301,11 @@ networks:
     internal: false
   data:
     internal: true
+  backup-egress:
+    internal: true
+  backup-egress-public:
+    driver: bridge
+    internal: false
 
 volumes:
   backup_state:

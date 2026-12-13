@@ -77,11 +77,19 @@ implementation; compose their values into `RESTIC_REPOSITORY` and
 `AWS_REGION` instead.
 
 `AWS_REGION` should contain the bucket's region identifier. The backup code
-forwards both `AWS_REGION` and `AWS_DEFAULT_REGION` when set. The isolated
-backup-test Compose service sets `AWS_DEFAULT_REGION` from the same
-`AWS_REGION` value so Restic receives the bucket's signing region. Use the
-region verified in the Backblaze bucket details rather than relying on a
-machine-wide AWS default.
+forwards both `AWS_REGION` and `AWS_DEFAULT_REGION` when set. Production and
+isolated test Compose map `AWS_DEFAULT_REGION` from `AWS_REGION` so Restic
+receives the bucket's signing region. Use the region verified in the Backblaze
+bucket details rather than relying on a machine-wide AWS default.
+
+Set `BACKUP_EGRESS_ALLOWED_HOST` to the exact hostname in
+`RESTIC_REPOSITORY`, without a scheme, port, or path. The current egress proxy
+accepts only HTTPS CONNECT requests to that B2 S3 endpoint on port 443 and
+rejects resolutions to non-public IP addresses. The backup container reaches
+the proxy over an internal network; only the proxy is attached to the
+external-egress bridge. The proxy receives the repository URI and endpoint
+hostname, but no Restic, PostgreSQL, or B2 credentials. Do not attach the
+backup container directly to the external bridge.
 
 ### Database URL and Compose environment
 
@@ -159,6 +167,11 @@ tagged `sentinel`, after backup and integrity-check commands succeed:
 - `BACKUP_STATUS_FILE` (default `/var/lib/sentinel/backup-state/status.json`)
 - `BACKUP_COMMAND_TIMEOUT_SECONDS` (default 14,400 seconds)
 - `BACKUP_RETRY_ATTEMPTS` (default 3 per scheduled run)
+
+The production backup container uses `/tmp` for `HOME` and
+`RESTIC_CACHE_DIR`; its root filesystem remains read-only. B2 access goes
+through the dedicated `backup-egress-proxy` service, which is the only backup
+component attached to the external bridge.
 
 Before each backup, preflight validates configuration and secret readability,
 checks that Restic is installed and the staging/status directories are
@@ -275,7 +288,9 @@ backup command.
 
 Copy `.env.backup.test.example` to `.env.backup.test`; `.gitignore` excludes the
 copied file. Configure a dedicated B2 test repository/region and paths to
-separate test secrets. The pgpass entry must match the test DB connection:
+separate test secrets. Use a separate B2 application key restricted to the test
+bucket; the repository allowlist does not establish key identity. The pgpass
+entry must match the test DB connection:
 
 ```text
 postgres-test:5432:sentinel_backup_test:sentinel_backup_test:<test-password>
@@ -292,6 +307,8 @@ these entries and formats; do not put credential contents in the file:
 
 ```dotenv
 RESTIC_REPOSITORY=s3:https://<bucket-region-s3-endpoint>/<bucket-name>/<dedicated-test-prefix>
+BACKUP_ISOLATED_TEST_REPOSITORY=<exact-same-RESTIC_REPOSITORY-value>
+BACKUP_EGRESS_ALLOWED_HOST=<exact-s3-endpoint-hostname>
 AWS_REGION=<bucket-region>
 BACKUP_DATABASE_URL=postgresql://sentinel_backup_test@postgres-test:5432/sentinel_backup_test
 RESTIC_PASSWORD_SECRET_FILE=<absolute-host-path-to-test-Restic-password-file>
@@ -305,17 +322,26 @@ and `AWS_REGION`. The credentials file must use an `[default]` profile and
 remain a host-side secret file readable by the Compose secret mechanism; do not
 make it world-readable. `BACKUP_DATABASE_URL` is intentionally constrained in
 isolated test mode to the exact disposable `postgres-test` host, database,
-user, and port. The test service explicitly sets
+user, and port. The configured repository must exactly match
+`BACKUP_ISOLATED_TEST_REPOSITORY`; this catches mismatched repository settings,
+but does not prove that the mounted key is test-scoped. The test service explicitly sets
 `BACKUP_RETENTION_ENABLED=false`; its report must show
 `"retention_executed": false`. Normal production configuration defaults to
 retention enabled.
 
 The base test Compose configuration is internal-only and cannot reach B2. The
 separate `compose.backup-test.egress.yaml` overlay is an explicit opt-in that
-adds a non-internal bridge network only to `backup-test`; `postgres-test`
-remains attached solely to the internal test network. It does not add
-production services or secrets, change the default `status` command, or enable
-scheduled execution. Review the merged configuration before using the overlay:
+adds an internal proxy network and a non-internal bridge only to
+`backup-egress-proxy`; `backup-test` reaches B2 only through the proxy, while
+`postgres-test` remains attached solely to the internal test network. The
+proxy allows only the configured B2 hostname on port 443 and receives no
+secrets. The overlay does not add production services or credentials, change
+the default `status` command, or enable scheduled execution. Review the merged
+configuration before using the overlay:
+
+The test backup service keeps its root filesystem read-only and uses the
+existing `/tmp` tmpfs for `HOME` and `RESTIC_CACHE_DIR`. The backup CLI creates
+and checks the cache directory before passing it to each Restic subprocess.
 
 ```sh
 docker compose --project-name sentinel-backup-test \
@@ -323,8 +349,8 @@ docker compose --project-name sentinel-backup-test \
   -f compose.backup-test.yaml -f compose.backup-test.egress.yaml config
 ```
 
-The overlay only enables network access; it does not itself run Restic or
-authorize a remote operation. Use the base file alone for local checks below.
+The overlay only enables the allowlisted proxy; it does not itself run Restic
+or authorize a remote operation. Use the base file alone for local checks below.
 
 After creating the test-only secret files and filling the ignored
 `.env.backup.test`, run only the local checks below:
@@ -357,12 +383,12 @@ tmpfs database.
 The test Compose file does not use `.env.production`, does not define or start
 the production PostgreSQL/Redis/API/worker services, and pins image pulling to
 `never`. The local `sentinel-backup:rc7` image must already be present; the
-test service bind-mounts the current backup Python package and entrypoint from
-the workspace. Its internal-only network intentionally prevents remote backup
-operations. Do not change that network or run the `backup`/`preflight` command
-as part of local validation. A later remote test needs a separately reviewed
-egress-enabled configuration and confirmation that the selected repository
-prefix is dedicated to that test.
+test service and proxy bind-mount the current backup Python package from the
+workspace. The backup container has no direct external network; only the
+proxy's separate bridge provides egress, and it allows only the configured B2
+hostname on port 443. Do not change that network or run the `backup`/`preflight`
+command with the base file alone. Remote test operations require the overlay,
+the exact repository allowlist, and a test-scoped B2 key.
 
 ## Recovery limitations
 

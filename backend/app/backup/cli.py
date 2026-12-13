@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from app.backup.egress_proxy import validate_b2_repository_host
+
 
 LOGGER = logging.getLogger("sentinel.backup")
 STAGING_DIRECTORY = Path("/tmp/sentinel-backup-staging")
@@ -128,6 +130,24 @@ class BackupConfig:
                 "RESTIC_REPOSITORY is not a valid remote repository location",
                 category="configuration",
             )
+        allowed_host = os.environ.get("BACKUP_EGRESS_ALLOWED_HOST", "").strip()
+        if allowed_host:
+            try:
+                validate_b2_repository_host(self.repository, allowed_host)
+            except ValueError as error:
+                raise BackupError(
+                    "configuration",
+                    "RESTIC_REPOSITORY does not match the allowlisted B2 endpoint",
+                    category="configuration",
+                ) from error
+            if os.environ.get("HTTPS_PROXY") != (
+                "http://backup-egress-proxy:3128"
+            ):
+                raise BackupError(
+                    "configuration",
+                    "HTTPS_PROXY must use the dedicated backup egress proxy",
+                    category="configuration",
+                )
         parsed_database_url = urlsplit(self.database_url)
         if (
             parsed_database_url.scheme not in {"postgres", "postgresql", "postgresql+psycopg"}
@@ -140,6 +160,12 @@ class BackupConfig:
                 category="configuration",
             )
         if self.isolated_test_mode:
+            if not allowed_host:
+                raise BackupError(
+                    "configuration",
+                    "BACKUP_EGRESS_ALLOWED_HOST is required in isolated test mode",
+                    category="configuration",
+                )
             try:
                 test_database_port = parsed_database_url.port
             except ValueError:
@@ -153,6 +179,22 @@ class BackupConfig:
                 raise BackupError(
                     "configuration",
                     "Isolated backup test database URL must target the disposable postgres-test database",
+                    category="configuration",
+                )
+            allowed_repository = os.environ.get(
+                "BACKUP_ISOLATED_TEST_REPOSITORY",
+                "",
+            ).strip()
+            if not allowed_repository:
+                raise BackupError(
+                    "configuration",
+                    "BACKUP_ISOLATED_TEST_REPOSITORY is required in isolated test mode",
+                    category="configuration",
+                )
+            if self.repository != allowed_repository:
+                raise BackupError(
+                    "configuration",
+                    "RESTIC_REPOSITORY does not match the isolated test repository allowlist",
                     category="configuration",
                 )
         for name, value in (
@@ -207,6 +249,29 @@ class BackupConfig:
         credentials_file = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
         if credentials_file:
             env["AWS_SHARED_CREDENTIALS_FILE"] = credentials_file
+        if os.environ.get("BACKUP_EGRESS_ALLOWED_HOST"):
+            https_proxy = os.environ.get("HTTPS_PROXY")
+            if https_proxy != "http://backup-egress-proxy:3128":
+                raise BackupError(
+                    "restic_proxy_preflight",
+                    "HTTPS_PROXY must use the dedicated backup egress proxy",
+                    category="configuration",
+                )
+            env["HTTPS_PROXY"] = https_proxy
+        cache_directory = os.environ.get("RESTIC_CACHE_DIR")
+        if cache_directory is not None:
+            if not cache_directory.strip():
+                raise BackupError(
+                    "restic_cache_preflight",
+                    "RESTIC_CACHE_DIR must not be empty",
+                    category="configuration",
+                )
+            cache_path = Path(cache_directory)
+            _ensure_writable_directory(
+                cache_path,
+                operation="restic_cache_preflight",
+            )
+            env["RESTIC_CACHE_DIR"] = str(cache_path)
         for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
             if os.environ.get(name):
                 env[name] = os.environ[name]
@@ -897,11 +962,29 @@ def _manifest_path(target: Path) -> Path:
 def _verify_restored_files(target: Path, manifest: dict[str, object]) -> None:
     staged = _manifest_path(target).parent
     database_info = manifest.get("database_dump")
-    if not isinstance(database_info, dict):
-        raise BackupError("restore_validation", "Database dump metadata is missing")
-    database_dump = staged / str(database_info.get("path", ""))
     if (
-        not database_dump.is_file()
+        not isinstance(database_info, dict)
+        or database_info.get("path") != "database.dump"
+    ):
+        raise BackupError(
+            "restore_validation",
+            "Database dump metadata is missing or invalid",
+        )
+    database_dump = staged / "database.dump"
+    try:
+        target_resolved = target.resolve(strict=True)
+        staged_resolved = staged.resolve(strict=True)
+        database_dump_resolved = database_dump.resolve(strict=True)
+    except OSError as error:
+        raise BackupError(
+            "restore_validation",
+            "Restored database dump failed integrity check",
+        ) from error
+    if (
+        not staged_resolved.is_relative_to(target_resolved)
+        or not database_dump_resolved.is_relative_to(staged_resolved)
+        or database_dump.is_symlink()
+        or not database_dump.is_file()
         or database_dump.stat().st_size != database_info.get("size")
         or _sha256_file(database_dump) != database_info.get("sha256")
     ):
@@ -963,7 +1046,17 @@ def restore(config: BackupConfig, *, snapshot: str, target: Path) -> dict[str, o
         timeout_seconds=config.command_timeout_seconds,
     )
     try:
-        manifest = json.loads(_manifest_path(target).read_text(encoding="utf-8"))
+        manifest_path = _manifest_path(target)
+        if not manifest_path.resolve(strict=True).is_relative_to(
+            target.resolve(strict=True)
+        ):
+            raise BackupError(
+                "restore_validation",
+                "Backup manifest is outside the restore target",
+            )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except BackupError:
+        raise
     except (OSError, json.JSONDecodeError) as error:
         raise BackupError("restore_validation", "Backup manifest is unavailable or malformed") from error
     _verify_restored_files(target, manifest)

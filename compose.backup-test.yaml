@@ -39,6 +39,8 @@ services:
       RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?Set a dedicated test repository in .env.backup.test}
       AWS_REGION: ${AWS_REGION:?Set the test bucket region in .env.backup.test}
       AWS_DEFAULT_REGION: ${AWS_REGION:?Set the test bucket region in .env.backup.test}
+      HOME: /tmp
+      RESTIC_CACHE_DIR: /tmp/restic-cache
       BACKUP_DATABASE_URL: ${BACKUP_DATABASE_URL:?Set the disposable postgres-test URL in .env.backup.test}
       BACKUP_ISOLATED_TEST_MODE: "true"
       BACKUP_RETENTION_ENABLED: "false"

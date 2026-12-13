@@ -10,6 +10,11 @@ import pytest
 from app.backup import cli
 from app.backup.cli import BackupConfig, BackupError
 
+TEST_REPOSITORY = (
+    "s3:https://s3.us-east-005.backblazeb2.com/"
+    "my-sentinel-backup-test/sentinel-test-restic"
+)
+
 
 def _config(tmp_path: Path, *, allow_local: bool = True) -> BackupConfig:
     restic_password = tmp_path / "restic-password"
@@ -30,6 +35,67 @@ def _config(tmp_path: Path, *, allow_local: bool = True) -> BackupConfig:
         allow_local_repository=allow_local,
         status_file=tmp_path / "backup-state" / "status.json",
     )
+
+
+def test_restic_environment_prepares_and_forwards_cache_directory(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    cache_directory = tmp_path / "restic-cache"
+    credentials_file = tmp_path / "aws-credentials"
+    monkeypatch.setenv("HOME", "/tmp")
+    monkeypatch.setenv("RESTIC_CACHE_DIR", str(cache_directory))
+    monkeypatch.setenv(
+        "HTTPS_PROXY",
+        "http://backup-egress-proxy:3128",
+    )
+    monkeypatch.setenv(
+        "BACKUP_EGRESS_ALLOWED_HOST",
+        "s3.us-east-005.backblazeb2.com",
+    )
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_file))
+    captured_environment: dict[str, str] = {}
+
+    def run(command, **kwargs):
+        captured_environment.update(kwargs["env"])
+        return cli.subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    cli._run(
+        ["restic", "snapshots", "--json"],
+        env=config.restic_environment(),
+        operation="restic_preflight",
+        timeout_seconds=30,
+    )
+
+    assert captured_environment["HOME"] == "/tmp"
+    assert captured_environment["RESTIC_CACHE_DIR"] == str(cache_directory)
+    assert captured_environment["HTTPS_PROXY"] == (
+        "http://backup-egress-proxy:3128"
+    )
+    assert captured_environment["RESTIC_REPOSITORY"] == config.repository
+    assert captured_environment["RESTIC_PASSWORD_FILE"] == str(
+        config.restic_password_file
+    )
+    assert captured_environment["AWS_SHARED_CREDENTIALS_FILE"] == str(
+        credentials_file
+    )
+    assert cache_directory.is_dir()
+    probe = cache_directory / "write-test"
+    probe.write_text("writable", encoding="utf-8")
+    probe.unlink()
+
+
+def test_restic_environment_rejects_empty_configured_cache_directory(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = _config(tmp_path)
+    monkeypatch.setenv("RESTIC_CACHE_DIR", " ")
+
+    with pytest.raises(BackupError, match="RESTIC_CACHE_DIR must not be empty"):
+        config.restic_environment()
 
 
 def test_backup_creates_one_snapshot_with_manifest_and_retention(tmp_path: Path, monkeypatch) -> None:
@@ -162,14 +228,68 @@ def test_backup_cli_reports_retention_execution(tmp_path: Path, monkeypatch, cap
 
 def test_isolated_test_mode_rejects_database_urls_outside_fixture_database(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     config = replace(
         _config(tmp_path),
+        repository=TEST_REPOSITORY,
+        allow_local_repository=False,
         isolated_test_mode=True,
         database_url="postgresql://sentinel_backup_test@production-db:5432/sentinel_backup_test",
     )
+    monkeypatch.setenv("BACKUP_EGRESS_ALLOWED_HOST", "s3.us-east-005.backblazeb2.com")
+    monkeypatch.setenv("HTTPS_PROXY", "http://backup-egress-proxy:3128")
+    monkeypatch.setenv("BACKUP_ISOLATED_TEST_REPOSITORY", TEST_REPOSITORY)
 
     with pytest.raises(BackupError, match="disposable postgres-test database"):
+        config.validate()
+
+
+def test_isolated_test_mode_requires_exact_repository_allowlist(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        repository=TEST_REPOSITORY,
+        allow_local_repository=False,
+        isolated_test_mode=True,
+        database_url=(
+            "postgresql://sentinel_backup_test@postgres-test:5432/"
+            "sentinel_backup_test"
+        ),
+    )
+    monkeypatch.setenv("BACKUP_EGRESS_ALLOWED_HOST", "s3.us-east-005.backblazeb2.com")
+    monkeypatch.setenv("HTTPS_PROXY", "http://backup-egress-proxy:3128")
+    monkeypatch.setenv(
+        "BACKUP_ISOLATED_TEST_REPOSITORY",
+        "s3:https://s3.us-east-005.backblazeb2.com/"
+        "another-bucket/sentinel-test-restic",
+    )
+
+    with pytest.raises(BackupError, match="does not match the isolated test"):
+        config.validate()
+
+    monkeypatch.setenv(
+        "BACKUP_ISOLATED_TEST_REPOSITORY",
+        config.repository,
+    )
+    config.validate()
+
+
+def test_egress_allowlist_requires_the_dedicated_proxy(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config = replace(
+        _config(tmp_path),
+        repository=TEST_REPOSITORY,
+        allow_local_repository=False,
+    )
+    monkeypatch.setenv("BACKUP_EGRESS_ALLOWED_HOST", "s3.us-east-005.backblazeb2.com")
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+
+    with pytest.raises(BackupError, match="dedicated backup egress proxy"):
         config.validate()
 
 
@@ -350,6 +470,50 @@ def test_restore_rejects_tampered_artifacts(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr(cli, "_run", run)
     with pytest.raises(BackupError, match="SBOM artifacts failed integrity"):
         cli.restore(config, snapshot="snapshot-1", target=target)
+
+
+def test_restore_rejects_database_dump_path_traversal(tmp_path: Path) -> None:
+    target = tmp_path / "restore"
+    staged = target / "tmp" / "sentinel-backup-staging"
+    staged.mkdir(parents=True)
+    outside_dump = target / "outside.dump"
+    outside_dump.write_bytes(b"dump")
+    manifest = {
+        "database_dump": {
+            "path": "../../outside.dump",
+            "size": outside_dump.stat().st_size,
+            "sha256": hashlib.sha256(outside_dump.read_bytes()).hexdigest(),
+        },
+        "artifacts": [],
+    }
+
+    with pytest.raises(BackupError, match="Database dump metadata.*invalid"):
+        cli._verify_restored_files(target, manifest)
+
+
+def test_restore_rejects_database_dump_symlink_outside_staging(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "restore"
+    staged = target / "tmp" / "sentinel-backup-staging"
+    staged.mkdir(parents=True)
+    outside_dump = tmp_path / "outside.dump"
+    outside_dump.write_bytes(b"dump")
+    try:
+        (staged / "database.dump").symlink_to(outside_dump)
+    except (OSError, NotImplementedError):
+        pytest.skip("Symlink creation is unavailable")
+    manifest = {
+        "database_dump": {
+            "path": "database.dump",
+            "size": outside_dump.stat().st_size,
+            "sha256": hashlib.sha256(outside_dump.read_bytes()).hexdigest(),
+        },
+        "artifacts": [],
+    }
+
+    with pytest.raises(BackupError, match="database dump failed integrity"):
+        cli._verify_restored_files(target, manifest)
 
 
 def test_scheduled_backup_retries_with_bounded_backoff(tmp_path: Path, monkeypatch) -> None:

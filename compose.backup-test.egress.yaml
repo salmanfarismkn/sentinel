@@ -1,10 +1,56 @@
 services:
   backup-test:
+    environment:
+      BACKUP_ISOLATED_TEST_REPOSITORY: ${BACKUP_ISOLATED_TEST_REPOSITORY:?Set the test repository allowlist in .env.backup.test}
+      BACKUP_EGRESS_ALLOWED_HOST: ${BACKUP_EGRESS_ALLOWED_HOST:?Set the test B2 S3 endpoint host in .env.backup.test}
+      HTTPS_PROXY: http://backup-egress-proxy:3128
+    depends_on:
+      backup-egress-proxy:
+        condition: service_healthy
     networks:
       - backup-test
       - backup-test-egress
 
+  backup-egress-proxy:
+    image: sentinel-backup:rc7
+    pull_policy: never
+    restart: "no"
+    user: "10001:10001"
+    entrypoint: ["python", "-m", "app.backup.egress_proxy"]
+    command: []
+    environment:
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:?Set a dedicated test repository in .env.backup.test}
+      BACKUP_EGRESS_ALLOWED_HOST: ${BACKUP_EGRESS_ALLOWED_HOST:?Set the test B2 S3 endpoint host in .env.backup.test}
+      BACKUP_EGRESS_PROXY_PORT: "3128"
+    volumes:
+      - type: bind
+        source: ./backend/app
+        target: /app/app
+        read_only: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.backup.egress_proxy", "--health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      backup-test-egress: {}
+      backup-test-egress-public:
+        gw_priority: 1
+
 networks:
   backup-test-egress:
+    internal: true
+  backup-test-egress-public:
     driver: bridge
     internal: false
