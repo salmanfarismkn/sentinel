@@ -16,6 +16,7 @@ jobs:
       api_image: ${{ steps.release.outputs.api_image }}
       worker_image: ${{ steps.release.outputs.worker_image }}
       frontend_image: ${{ steps.release.outputs.frontend_image }}
+      backup_image: ${{ steps.release.outputs.backup_image }}
     steps:
       - name: Check out repository history
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -51,6 +52,7 @@ jobs:
           echo "api_image=${image_base}-api" >> "$GITHUB_OUTPUT"
           echo "worker_image=${image_base}-worker" >> "$GITHUB_OUTPUT"
           echo "frontend_image=${image_base}-frontend" >> "$GITHUB_OUTPUT"
+          echo "backup_image=${image_base}-backup" >> "$GITHUB_OUTPUT"
 
   backend:
     name: Backend tests
@@ -110,6 +112,8 @@ jobs:
       worker_digest: ${{ steps.worker.outputs.digest }}
       frontend_image: ${{ needs.prepare.outputs.frontend_image }}
       frontend_digest: ${{ steps.frontend.outputs.digest }}
+      backup_image: ${{ needs.prepare.outputs.backup_image }}
+      backup_digest: ${{ steps.backup.outputs.digest }}
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -156,6 +160,17 @@ jobs:
           sbom: true
           tags: ${{ needs.prepare.outputs.frontend_image }}:${{ needs.prepare.outputs.tag }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish backup image
+        id: backup
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.backup
+          target: backup
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.backup_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
       - name: Prepare SBOM output directory
         run: mkdir -p "${RUNNER_TEMP}/release-sboms"
       - name: Generate API CycloneDX SBOM
@@ -188,6 +203,17 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           format: cyclonedx-json
           output-file: ${{ runner.temp }}/release-sboms/frontend.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate backup CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.backup_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/backup.cdx.json
           syft-version: v1.57.2
           upload-artifact: false
           upload-release-assets: false
@@ -244,3 +270,5 @@ jobs:
       worker_digest: ${{ needs.publish.outputs.worker_digest }}
       frontend_image: ${{ needs.publish.outputs.frontend_image }}
       frontend_digest: ${{ needs.publish.outputs.frontend_digest }}
+      backup_image: ${{ needs.publish.outputs.backup_image }}
+      backup_digest: ${{ needs.publish.outputs.backup_digest }}

@@ -140,6 +140,11 @@ are rejected. The Compose worker runs as an unprivileged user, read-only apart
 from its temporary workspace and artifact volume, with no Docker socket. Change
 limits with the `SENTINEL_SCAN_*` settings in `.env`.
 
+In production the worker removes credential environment variables after
+loading its settings and prevents same-container child processes from inspecting
+its process environment or memory through Linux procfs. This is defense in
+depth, not per-scan container or network isolation.
+
 The original CycloneDX document is validated, hashed with SHA-256, stored in
 the persistent `sbom_artifacts` volume, and associated with the tenant,
 repository, scan-job ID, exact commit, generation timestamp, and Syft version.
@@ -493,7 +498,9 @@ checksum-verified Syft, Grype, Gitleaks, and Trivy tools.
 ### Required production environment
 
 Copy `.env.production.example` to `.env.production`, then replace every blank
-required value before starting the deployment. The registry encryption key may
+required value before starting the deployment. Also copy
+`.env.backup.production.example` to `.env.backup.production` and configure its
+repository, region, endpoint, and mounted secret-file paths. The registry encryption key may
 remain blank only if private-registry credentials will not be used:
 
 | Variable | Purpose |
@@ -503,6 +510,7 @@ remain blank only if private-registry credentials will not be used:
 | `SENTINEL_DATABASE_URL` | SQLAlchemy PostgreSQL URL; password must match `POSTGRES_PASSWORD` |
 | `SENTINEL_REDIS_URL` | Redis URL with password; password must match `REDIS_PASSWORD` |
 | `SENTINEL_JWT_SECRET_KEY` | Access-token signing key |
+| `SENTINEL_AUTH_TRUSTED_PROXY_CIDRS` | Docker subnet(s) allowed to provide the forwarded client IP |
 | `SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY` | Fernet key for stored GitHub credentials |
 | `SENTINEL_GITHUB_WEBHOOK_SECRET` | Shared secret for GitHub webhook signature validation |
 | `SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY` | Fernet key, required only when using private-registry credentials |
@@ -531,9 +539,9 @@ organization's approved storage and recovery procedures.
 From the repository root in PowerShell:
 
 ```powershell
-docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml up --build -d
-docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml ps --all
-docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml logs api worker dispatcher migrate frontend
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml up --build -d
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml ps --all
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml logs api worker dispatcher migrate frontend backup backup-egress-proxy
 ```
 
 Compose runs Alembic migrations as a one-shot service before starting the API,
@@ -545,7 +553,9 @@ liveness check. The worker health check observes its Redis heartbeat.
 Production containers use non-root users, read-only application filesystems,
 dropped Linux capabilities, `no-new-privileges`, health checks, bounded
 resources, and restart policies. The scanner worker has a no-exec temporary
-workspace and no Docker socket. PostgreSQL and Redis are not host-published.
+workspace and no Docker socket. Production scan jobs are processed one at a
+time to keep the configured workspace and memory bounds meaningful.
+PostgreSQL and Redis are not host-published.
 The app network still has outbound access for GitHub and vulnerability
 intelligence; enforce egress allowlists at the host or infrastructure layer.
 The Compose CPU and memory bounds are conservative starting values and should
@@ -554,7 +564,7 @@ be sized and monitored for the deployment workload.
 Stop production services without deleting persistent data:
 
 ```powershell
-docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml down
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml down
 ```
 
 Do not use `down --volumes` for a deployment with data to preserve.
@@ -790,7 +800,7 @@ protect version tags (for example with a `v*` tag ruleset) so untrusted users
 cannot trigger a release from an arbitrary ref.
 
 Release images are pushed as `ghcr.io/<owner>/<repository>-api`,
-`-worker`, and `-frontend`, tagged with the release version. Their deployment
+`-worker`, `-frontend`, and `-backup`, tagged with the release version. Their deployment
 references use registry digests, not mutable tags. The release job also
 uploads CycloneDX JSON SBOMs as a `release-sboms` workflow artifact with a
 90-day retention period. The image-build workflow embeds a BuildKit SBOM
@@ -817,12 +827,14 @@ Add these environment-level secrets:
 | `PRODUCTION_SSH_PRIVATE_KEY` | Private key for the dedicated deployment account |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | Pre-verified SSH host key entry; do not generate trust with `ssh-keyscan` during deployment |
 
-Provision `.env.production` on the host before the first deployment; the
-workflow deliberately does not copy or print it. Install Docker Engine and the
+Provision both `.env.production` and `.env.backup.production` on the host before
+the first deployment; the workflow deliberately does not copy or print them.
+The deployment loads both files for Compose interpolation. Install Docker Engine and the
 Compose plugin, grant the deployment account only the access needed to deploy
 the application, configure outbound access to GHCR, and arrange TLS termination
 in front of `127.0.0.1:8080`. The workflow copies only the Compose files,
-verifies each release image before connecting, pulls and deploys exact digests,
+verifies each API, worker, frontend, and backup release image before connecting,
+pulls and deploys exact digests,
 waits for API readiness, and logs out of GHCR on the host. Persistent volumes
 are not removed. The SSH private key must be usable in non-interactive CI
 (unencrypted, or issued specifically for this deployment); protect it with
@@ -837,6 +849,14 @@ deployment and rotate it. OIDC is used for artifact signing and attestations,
 not for SSH authentication. Registry access uses the short-lived
 `GITHUB_TOKEN`; grant the repository's Actions workflow access to the GHCR
 packages. Do not expose production environment secrets to pull-request jobs.
+The external TLS ingress must overwrite `X-Forwarded-For` with the connecting
+client address, not append an untrusted client-supplied value. The frontend
+proxy appends its peer address, and the API honors the forwarded address only
+when its immediate peer is inside `SENTINEL_AUTH_TRUSTED_PROXY_CIDRS`.
+Authentication rate limits use Redis: login defaults to 60 requests per trusted
+client IP and 10 per normalized account per 15 minutes; registration defaults
+to 30 per IP and 5 per account per hour. If Redis is unavailable, these public
+endpoints fail closed with HTTP 503.
 
 Artifact-attestation availability depends on GitHub's plan and repository
 visibility. Public repositories publish attestations through Sigstore's public
@@ -864,6 +884,7 @@ Pop-Location
 docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
 docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
 docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
+docker build --pull --target backup --file Dockerfile.backup --tag sentinel-backup:ci .
 ```
 
 GitHub-hosted workflow execution requires pushing the workflow files to the

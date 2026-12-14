@@ -11,7 +11,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from app.backup.egress_proxy import validate_b2_repository_host
@@ -22,6 +22,8 @@ STAGING_DIRECTORY = Path("/tmp/sentinel-backup-staging")
 DEFAULT_STATUS_FILE = Path("/var/lib/sentinel/backup-state/status.json")
 REMOTE_REPOSITORY_PREFIXES = ("s3:", "sftp:", "rest:", "rclone:", "azure:", "gs:", "b2:")
 _SNAPSHOT_ID = re.compile(r"^[0-9a-f]{64}$")
+_BACKUP_ID = re.compile(r"^[0-9a-f]{32}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class BackupError(Exception):
@@ -578,6 +580,7 @@ def _read_status(config: BackupConfig) -> dict[str, object]:
             "last_attempt_backup_id": None,
             "last_attempt_restic_snapshot_id": None,
             "last_attempt_retention_executed": None,
+            "scheduled_run_id": None,
             "last_success_at": None,
             "last_backup_id": None,
             "last_restic_snapshot_id": None,
@@ -628,13 +631,20 @@ def _write_status(config: BackupConfig, status_data: dict[str, object]) -> None:
         ) from error
 
 
-def _record_attempt_started(config: BackupConfig) -> None:
+def _record_attempt_started(
+    config: BackupConfig,
+    *,
+    backup_id: str,
+    scheduled: bool,
+) -> None:
     status_data = _read_status(config)
     status_data["last_attempt_state"] = "running"
     status_data["last_attempt_started_at"] = datetime.now(timezone.utc).isoformat()
-    status_data["last_attempt_backup_id"] = None
+    status_data["last_attempt_backup_id"] = backup_id
     status_data["last_attempt_restic_snapshot_id"] = None
     status_data["last_attempt_retention_executed"] = None
+    if scheduled:
+        status_data["scheduled_run_id"] = backup_id
     _write_status(config, status_data)
 
 
@@ -666,7 +676,12 @@ def _record_failure(config: BackupConfig, error: BackupError) -> None:
     _write_status(config, status_data)
 
 
-def _record_success(config: BackupConfig, summary: dict[str, object]) -> None:
+def _record_success(
+    config: BackupConfig,
+    summary: dict[str, object],
+    *,
+    scheduled: bool,
+) -> None:
     status_data = _read_status(config)
     completed_at = datetime.now(timezone.utc).isoformat()
     status_data.update(
@@ -684,6 +699,8 @@ def _record_success(config: BackupConfig, summary: dict[str, object]) -> None:
             "last_failure": None,
         }
     )
+    if scheduled:
+        status_data["scheduled_run_id"] = None
     _write_status(config, status_data)
 
 
@@ -725,12 +742,15 @@ def backup_status(
         success_age_seconds is not None
         and success_age_seconds > config.interval_seconds + config.health_grace_seconds
     )
+    has_success = last_success_at is not None
     healthy = (
-        attempt_is_active
-        or (
+        has_success
+        and _failure_count(data) == 0
+        and not missed_schedule
+        and not attempt_timed_out
+        and (
             data.get("last_attempt_state") == "succeeded"
-            and _failure_count(data) == 0
-            and not missed_schedule
+            or attempt_is_active
         )
     )
     return {
@@ -800,11 +820,275 @@ def _artifact_inventory(root: Path) -> list[dict[str, object]]:
     return sorted(entries, key=lambda entry: str(entry["path"]))
 
 
-def backup(config: BackupConfig) -> dict[str, object]:
-    _record_attempt_started(config)
+def _restic_json_records(output: str, *, operation: str) -> list[dict[str, object]]:
+    if not output.strip():
+        raise BackupError(
+            operation,
+            "Restic returned empty snapshot contents",
+            category="execution",
+        )
     try:
-        summary = _create_backup(config)
-        _record_success(config, summary)
+        parsed = json.loads(output)
+    except json.JSONDecodeError:
+        records: list[dict[str, object]] = []
+        try:
+            for line in output.splitlines():
+                if line.strip():
+                    record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise ValueError
+                    records.append(record)
+        except (json.JSONDecodeError, ValueError) as error:
+            raise BackupError(
+                operation,
+                "Restic returned malformed snapshot contents",
+                category="execution",
+            ) from error
+        return records
+    if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+        return parsed
+    if isinstance(parsed, dict):
+        return [parsed]
+    raise BackupError(
+        operation,
+        "Restic returned malformed snapshot contents",
+        category="execution",
+    )
+
+
+def _manifest_file_inventory(
+    manifest: object,
+    *,
+    manifest_size: int,
+    backup_id: str,
+) -> dict[str, int]:
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("format_version")) is not int
+        or manifest.get("format_version") != 1
+        or manifest.get("backup_id") != backup_id
+        or not isinstance(manifest.get("created_at"), str)
+    ):
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot manifest does not match the backup run",
+            category="execution",
+        )
+    try:
+        created_at = datetime.fromisoformat(manifest["created_at"])
+    except ValueError as error:
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot manifest timestamp is malformed",
+            category="execution",
+        ) from error
+    if created_at.tzinfo is None:
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot manifest timestamp is malformed",
+            category="execution",
+        )
+    database = manifest.get("database_dump")
+    artifacts = manifest.get("artifacts")
+    if (
+        not isinstance(database, dict)
+        or database.get("path") != "database.dump"
+        or type(database.get("size")) is not int
+        or database["size"] < 0
+        or not isinstance(database.get("sha256"), str)
+        or not _SHA256.fullmatch(database["sha256"])
+        or not isinstance(artifacts, list)
+    ):
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot manifest inventory is malformed",
+            category="execution",
+        )
+
+    files = {
+        "tmp/sentinel-backup-staging/database.dump": database["size"],
+        "tmp/sentinel-backup-staging/manifest.json": manifest_size,
+    }
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise BackupError(
+                "restic_retry_verify",
+                "Existing snapshot manifest inventory is malformed",
+                category="execution",
+            )
+        path = artifact.get("path")
+        size = artifact.get("size")
+        digest = artifact.get("sha256")
+        artifact_path = PurePosixPath(path) if isinstance(path, str) else None
+        if (
+            not isinstance(path, str)
+            or not path
+            or "\\" in path
+            or artifact_path is None
+            or artifact_path.is_absolute()
+            or artifact_path.as_posix() != path
+            or any(part in {"", ".", ".."} for part in artifact_path.parts)
+            or type(size) is not int
+            or size < 0
+            or not isinstance(digest, str)
+            or not _SHA256.fullmatch(digest)
+        ):
+            raise BackupError(
+                "restic_retry_verify",
+                "Existing snapshot manifest inventory is malformed",
+                category="execution",
+            )
+        snapshot_path = f"var/lib/sentinel/artifacts/{path}"
+        if snapshot_path in files:
+            raise BackupError(
+                "restic_retry_verify",
+                "Existing snapshot manifest contains duplicate file paths",
+                category="execution",
+            )
+        files[snapshot_path] = size
+    return files
+
+
+def _find_completed_run(
+    config: BackupConfig,
+    backup_id: str,
+    restic_env: dict[str, str],
+) -> dict[str, object] | None:
+    run_tag = f"sentinel-backup-id:{backup_id}"
+    output = _run(
+        ["restic", "snapshots", "--json", "--tag", run_tag],
+        env=restic_env,
+        operation="restic_retry_snapshots",
+        timeout_seconds=config.command_timeout_seconds,
+    )
+    snapshots = _restic_json_records(output, operation="restic_retry_verify")
+    if not snapshots:
+        return None
+    candidates: list[dict[str, object]] = []
+    for snapshot in snapshots:
+        tags = snapshot.get("tags")
+        if not isinstance(tags, list) or not all(
+            isinstance(tag, str) for tag in tags
+        ):
+            raise BackupError(
+                "restic_retry_verify",
+                "Restic returned a snapshot with malformed tags",
+                category="execution",
+            )
+        if run_tag in tags:
+            candidates.append(snapshot)
+    if len(candidates) != 1:
+        raise BackupError(
+            "restic_retry_verify",
+            "Backup run tag did not identify exactly one snapshot",
+            category="execution",
+        )
+
+    snapshot = candidates[0]
+    snapshot_id = snapshot.get("id")
+    tags = snapshot["tags"]
+    if (
+        not isinstance(snapshot_id, str)
+        or not _SNAPSHOT_ID.fullmatch(snapshot_id)
+        or not {"sentinel", backup_id, run_tag}.issubset(set(tags))
+    ):
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot tags do not match the backup run",
+            category="execution",
+        )
+
+    listing = _run(
+        ["restic", "ls", "--json", snapshot_id],
+        env=restic_env,
+        operation="restic_retry_list",
+        timeout_seconds=config.command_timeout_seconds,
+    )
+    listed_files: dict[str, int] = {}
+    for record in _restic_json_records(listing, operation="restic_retry_verify"):
+        if record.get("struct_type") == "snapshot" or record.get("type") == "dir":
+            continue
+        if record.get("type") != "file":
+            raise BackupError(
+                "restic_retry_verify",
+                "Existing snapshot contains an unsupported file type",
+                category="execution",
+            )
+        path = record.get("path")
+        size = record.get("size")
+        if (
+            not isinstance(path, str)
+            or type(size) is not int
+            or size < 0
+        ):
+            raise BackupError(
+                "restic_retry_verify",
+                "Restic returned a malformed snapshot file listing",
+                category="execution",
+            )
+        normalized_path = path.lstrip("/")
+        if (
+            not normalized_path
+            or any(part in {"", ".", ".."} for part in PurePosixPath(normalized_path).parts)
+            or normalized_path in listed_files
+        ):
+            raise BackupError(
+                "restic_retry_verify",
+                "Restic returned an unsafe or duplicate snapshot path",
+                category="execution",
+            )
+        listed_files[normalized_path] = size
+
+    manifest_output = _run(
+        [
+            "restic",
+            "dump",
+            snapshot_id,
+            "/tmp/sentinel-backup-staging/manifest.json",
+        ],
+        env=restic_env,
+        operation="restic_retry_manifest",
+        timeout_seconds=config.command_timeout_seconds,
+    )
+    try:
+        manifest = json.loads(manifest_output)
+    except json.JSONDecodeError as error:
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot manifest is malformed",
+            category="execution",
+        ) from error
+    expected_files = _manifest_file_inventory(
+        manifest,
+        manifest_size=len(manifest_output.encode("utf-8")),
+        backup_id=backup_id,
+    )
+    if listed_files != expected_files:
+        raise BackupError(
+            "restic_retry_verify",
+            "Existing snapshot files do not match its manifest",
+            category="execution",
+        )
+    return {"snapshot_id": snapshot_id, "manifest": manifest}
+
+
+def backup(
+    config: BackupConfig,
+    *,
+    backup_id: str | None = None,
+    scheduled: bool = False,
+) -> dict[str, object]:
+    run_id = backup_id or uuid.uuid4().hex
+    if not _BACKUP_ID.fullmatch(run_id):
+        raise BackupError(
+            "backup_run",
+            "Backup run identifier is invalid",
+            category="configuration",
+        )
+    _record_attempt_started(config, backup_id=run_id, scheduled=scheduled)
+    try:
+        summary = _create_backup(config, backup_id=run_id)
+        _record_success(config, summary, scheduled=scheduled)
     except BackupError as error:
         try:
             _record_failure(config, error)
@@ -825,125 +1109,142 @@ def backup(config: BackupConfig) -> dict[str, object]:
     return summary
 
 
-def _create_backup(config: BackupConfig) -> dict[str, object]:
+def _create_backup(config: BackupConfig, *, backup_id: str) -> dict[str, object]:
     preflight(config)
-    backup_id = uuid.uuid4().hex
-    created_at = datetime.now(timezone.utc).isoformat()
-    try:
-        if STAGING_DIRECTORY.is_symlink():
+    restic_env = config.restic_environment()
+    existing = _find_completed_run(config, backup_id, restic_env)
+    if existing is None:
+        created_at = datetime.now(timezone.utc).isoformat()
+        try:
+            if STAGING_DIRECTORY.is_symlink():
+                raise BackupError(
+                    "staging",
+                    "Backup staging path cannot be a symlink",
+                    category="configuration",
+                )
+            STAGING_DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(STAGING_DIRECTORY, 0o700)
+        except OSError as error:
             raise BackupError(
                 "staging",
-                "Backup staging path cannot be a symlink",
+                "Unable to prepare private backup staging",
                 category="configuration",
-            )
-        STAGING_DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(STAGING_DIRECTORY, 0o700)
-    except OSError as error:
-        raise BackupError(
-            "staging",
-            "Unable to prepare private backup staging",
-            category="configuration",
-        ) from error
+            ) from error
 
-    database_dump = STAGING_DIRECTORY / "database.dump"
-    manifest_path = STAGING_DIRECTORY / "manifest.json"
-    try:
-        _run(
-            [
-                "pg_dump",
-                "--format=custom",
-                "--no-owner",
-                "--no-acl",
-                "--file",
-                str(database_dump),
-                "--dbname",
-                config.database_url,
-            ],
-            env=config.postgres_environment(),
-            operation="pg_dump",
-            timeout_seconds=config.command_timeout_seconds,
-        )
-        if not database_dump.is_file():
-            raise BackupError("pg_dump", "Database dump was not created")
-        manifest = {
-            "format_version": 1,
-            "backup_id": backup_id,
-            "created_at": created_at,
-            "database_dump": {
-                "path": "database.dump",
-                "size": database_dump.stat().st_size,
-                "sha256": _sha256_file(database_dump),
-            },
-            "artifacts": _artifact_inventory(config.artifact_directory),
-        }
-        manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-        os.chmod(manifest_path, 0o600)
-        restic_env = config.restic_environment()
-        backup_output = _run(
-            [
-                "restic",
-                "backup",
-                "--json",
-                "--tag",
-                "sentinel",
-                "--tag",
-                backup_id,
-                "--tag",
-                f"sentinel-backup-id:{backup_id}",
-                str(STAGING_DIRECTORY),
-                str(config.artifact_directory),
-            ],
-            env=restic_env,
-            operation="restic_backup",
-            timeout_seconds=config.command_timeout_seconds,
-        )
-        restic_snapshot_id = _parse_snapshot_id(backup_output)
+        database_dump = STAGING_DIRECTORY / "database.dump"
+        manifest_path = STAGING_DIRECTORY / "manifest.json"
+        try:
+            _run(
+                [
+                    "pg_dump",
+                    "--format=custom",
+                    "--no-owner",
+                    "--no-acl",
+                    "--file",
+                    str(database_dump),
+                    "--dbname",
+                    config.database_url,
+                ],
+                env=config.postgres_environment(),
+                operation="pg_dump",
+                timeout_seconds=config.command_timeout_seconds,
+            )
+            if not database_dump.is_file():
+                raise BackupError("pg_dump", "Database dump was not created")
+            manifest = {
+                "format_version": 1,
+                "backup_id": backup_id,
+                "created_at": created_at,
+                "database_dump": {
+                    "path": "database.dump",
+                    "size": database_dump.stat().st_size,
+                    "sha256": _sha256_file(database_dump),
+                },
+                "artifacts": _artifact_inventory(config.artifact_directory),
+            }
+            manifest_path.write_text(
+                json.dumps(manifest, sort_keys=True),
+                encoding="utf-8",
+            )
+            os.chmod(manifest_path, 0o600)
+            backup_output = _run(
+                [
+                    "restic",
+                    "backup",
+                    "--json",
+                    "--tag",
+                    "sentinel",
+                    "--tag",
+                    backup_id,
+                    "--tag",
+                    f"sentinel-backup-id:{backup_id}",
+                    str(STAGING_DIRECTORY),
+                    str(config.artifact_directory),
+                ],
+                env=restic_env,
+                operation="restic_backup",
+                timeout_seconds=config.command_timeout_seconds,
+            )
+            restic_snapshot_id = _parse_snapshot_id(backup_output)
+            _record_snapshot_created(
+                config,
+                backup_id=backup_id,
+                restic_snapshot_id=restic_snapshot_id,
+            )
+            if _artifact_inventory(config.artifact_directory) != manifest["artifacts"]:
+                raise BackupError(
+                    "artifact_consistency",
+                    "SBOM artifacts changed while the backup snapshot was created",
+                )
+        finally:
+            for path in (database_dump, manifest_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.error(
+                        "backup_staging_cleanup_failed",
+                        extra={"path_name": path.name},
+                    )
+    else:
+        manifest = existing["manifest"]
+        restic_snapshot_id = existing["snapshot_id"]
+        created_at = manifest["created_at"]
         _record_snapshot_created(
             config,
             backup_id=backup_id,
             restic_snapshot_id=restic_snapshot_id,
         )
-        if _artifact_inventory(config.artifact_directory) != manifest["artifacts"]:
-            raise BackupError(
-                "artifact_consistency",
-                "SBOM artifacts changed while the backup snapshot was created",
-            )
-        check_option = (
-            "--read-data"
-            if config.integrity_check_percent == 100
-            else f"--read-data-subset={config.integrity_check_percent}%"
-        )
+
+    check_option = (
+        "--read-data"
+        if config.integrity_check_percent == 100
+        else f"--read-data-subset={config.integrity_check_percent}%"
+    )
+    _run(
+        ["restic", "check", check_option],
+        env=restic_env,
+        operation="restic_integrity_check",
+        timeout_seconds=config.command_timeout_seconds,
+    )
+    if config.retention_enabled:
         _run(
-            ["restic", "check", check_option],
+            [
+                "restic",
+                "forget",
+                "--tag",
+                "sentinel",
+                "--keep-daily",
+                str(config.keep_daily),
+                "--keep-weekly",
+                str(config.keep_weekly),
+                "--keep-monthly",
+                str(config.keep_monthly),
+                "--prune",
+            ],
             env=restic_env,
-            operation="restic_integrity_check",
+            operation="restic_retention",
             timeout_seconds=config.command_timeout_seconds,
         )
-        if config.retention_enabled:
-            _run(
-                [
-                    "restic",
-                    "forget",
-                    "--tag",
-                    "sentinel",
-                    "--keep-daily",
-                    str(config.keep_daily),
-                    "--keep-weekly",
-                    str(config.keep_weekly),
-                    "--keep-monthly",
-                    str(config.keep_monthly),
-                    "--prune",
-                ],
-                env=restic_env,
-                operation="restic_retention",
-                timeout_seconds=config.command_timeout_seconds,
-            )
-    finally:
-        for path in (database_dump, manifest_path):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                LOGGER.error("backup_staging_cleanup_failed", extra={"path_name": path.name})
     summary = {
         "backup_id": backup_id,
         "created_at": created_at,
@@ -1072,9 +1373,21 @@ def restore(config: BackupConfig, *, snapshot: str, target: Path) -> dict[str, o
 
 
 def run_scheduled_backup(config: BackupConfig) -> dict[str, object]:
+    status_data = _read_status(config)
+    persisted_run_id = status_data.get("scheduled_run_id")
+    if persisted_run_id is not None and (
+        not isinstance(persisted_run_id, str)
+        or not _BACKUP_ID.fullmatch(persisted_run_id)
+    ):
+        raise BackupError(
+            "status",
+            "Persisted scheduled backup run identifier is malformed",
+            category="configuration",
+        )
+    backup_id = persisted_run_id or uuid.uuid4().hex
     for attempt in range(1, config.retry_attempts + 1):
         try:
-            return backup(config)
+            return backup(config, backup_id=backup_id, scheduled=True)
         except BackupError as error:
             LOGGER.error(
                 "scheduled_backup_attempt_failed",

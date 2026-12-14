@@ -26,3 +26,5 @@ jobs:
         run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
       - name: Build frontend image
         run: docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
+      - name: Build backup image
+        run: docker build --pull --target backup --file Dockerfile.backup --tag sentinel-backup:ci .

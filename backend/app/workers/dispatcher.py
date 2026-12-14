@@ -7,7 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import get_settings
 from app.core.logging import configure_logging, get_logger
 from app.db.session import close_database, get_session_factory
-from app.services.health import close_redis
+from app.services.health import close_redis, get_redis_client
 from app.services.intelligence_refresh import (
     dispatch_due_intelligence_refreshes,
     enqueue_due_scheduled_refreshes,
@@ -27,6 +27,19 @@ from app.workers.tasks import (
 configure_logging()
 logger = get_logger(__name__)
 _shutdown = Event()
+_HEARTBEAT_KEY = "sentinel:dispatcher:heartbeat"
+
+
+def dispatcher_is_healthy() -> bool:
+    try:
+        return bool(get_redis_client().exists(_HEARTBEAT_KEY))
+    except RedisError:
+        return False
+
+
+def _record_dispatcher_heartbeat(poll_interval_seconds: int) -> None:
+    ttl = max(60, poll_interval_seconds * 3)
+    get_redis_client().set(_HEARTBEAT_KEY, "ok", ex=ttl)
 
 
 def request_shutdown(_signum: int, _frame: object) -> None:
@@ -41,6 +54,10 @@ def run_dispatcher() -> None:
     signal.signal(signal.SIGINT, request_shutdown)
     logger.info("scan_outbox_dispatcher_started")
     try:
+        try:
+            get_redis_client().delete(_HEARTBEAT_KEY)
+        except RedisError:
+            logger.error("scan_outbox_dispatcher_heartbeat_initialization_failed")
         while not _shutdown.is_set():
             try:
                 recover_abandoned_jobs(session_factory)
@@ -56,10 +73,17 @@ def run_dispatcher() -> None:
                     session_factory,
                     enqueue=enqueue_intelligence_refresh,
                 )
+                _record_dispatcher_heartbeat(
+                    settings.scan_outbox_poll_interval_seconds,
+                )
             except (SQLAlchemyError, RedisError):
                 logger.error("scan_outbox_dispatch_cycle_failed")
             _shutdown.wait(settings.scan_outbox_poll_interval_seconds)
     finally:
+        try:
+            get_redis_client().delete(_HEARTBEAT_KEY)
+        except RedisError:
+            logger.warning("scan_outbox_dispatcher_heartbeat_cleanup_failed")
         close_database()
         close_redis()
         logger.info("scan_outbox_dispatcher_stopped")

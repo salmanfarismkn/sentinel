@@ -1,6 +1,7 @@
 from functools import lru_cache
+from ipaddress import ip_network
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,13 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr | None = None
     jwt_access_token_minutes: int = Field(default=15, ge=1, le=1440)
     jwt_issuer: str = "sentinel"
+    auth_trusted_proxy_cidrs: str = "172.16.0.0/12"
+    auth_login_ip_limit: int = Field(default=60, ge=1)
+    auth_login_account_limit: int = Field(default=10, ge=1)
+    auth_login_window_seconds: int = Field(default=900, ge=1)
+    auth_registration_ip_limit: int = Field(default=30, ge=1)
+    auth_registration_account_limit: int = Field(default=5, ge=1)
+    auth_registration_window_seconds: int = Field(default=3600, ge=1)
     github_webhook_secret: SecretStr | None = None
     github_token_encryption_key: SecretStr | None = None
     github_attestation_token: SecretStr | None = None
@@ -96,6 +104,14 @@ class Settings(BaseSettings):
     intelligence_max_detail_fetches: int = Field(default=500, ge=1, le=5000)
     intelligence_refresh_max_attempts: int = Field(default=3, ge=1, le=10)
     intelligence_refresh_lease_seconds: int = Field(default=3600, ge=60, le=14400)
+
+    @field_validator("auth_trusted_proxy_cidrs")
+    @classmethod
+    def validate_auth_trusted_proxy_cidrs(cls, value: str) -> str:
+        for cidr in value.split(","):
+            if cidr.strip():
+                ip_network(cidr.strip(), strict=False)
+        return value
 
     @model_validator(mode="after")
     def validate_worker_heartbeat_timing(self) -> "Settings":

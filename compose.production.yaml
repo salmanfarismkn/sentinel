@@ -60,7 +60,14 @@ services:
         required: true
     environment:
       SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
-      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
+      SENTINEL_REDIS_URL: ""
+      SENTINEL_JWT_SECRET_KEY: ""
+      SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY: ""
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: ""
+      SENTINEL_GITHUB_WEBHOOK_SECRET: ""
+      SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ""
+      POSTGRES_PASSWORD: ""
+      REDIS_PASSWORD: ""
     restart: "no"
     read_only: true
     security_opt:
@@ -91,6 +98,8 @@ services:
       SENTINEL_GITHUB_ATTESTATION_TOKEN: ${SENTINEL_GITHUB_ATTESTATION_TOKEN-}
       SENTINEL_GITHUB_WEBHOOK_SECRET: ${SENTINEL_GITHUB_WEBHOOK_SECRET:?Set SENTINEL_GITHUB_WEBHOOK_SECRET in .env.production}
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      POSTGRES_PASSWORD: ""
+      REDIS_PASSWORD: ""
     command:
       [
         "uvicorn",
@@ -131,12 +140,27 @@ services:
     environment:
       SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
       SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:?Set SENTINEL_REDIS_URL in .env.production}
-      SENTINEL_JWT_SECRET_KEY: ${SENTINEL_JWT_SECRET_KEY:?Set SENTINEL_JWT_SECRET_KEY in .env.production}
+      SENTINEL_JWT_SECRET_KEY: ""
       SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY: ${SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY:?Set SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY in .env.production}
-      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: ""
+      SENTINEL_GITHUB_WEBHOOK_SECRET: ""
       SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
       SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
+      POSTGRES_PASSWORD: ""
+      REDIS_PASSWORD: ""
+      SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ${SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY-}
+    command:
+      [
+        "dramatiq",
+        "app.workers.tasks",
+        "--processes",
+        "1",
+        "--threads",
+        "1",
+        "--worker-shutdown-timeout",
+        "1200000",
+      ]
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -166,7 +190,13 @@ services:
     environment:
       SENTINEL_DATABASE_URL: ${SENTINEL_DATABASE_URL:?Set SENTINEL_DATABASE_URL in .env.production}
       SENTINEL_REDIS_URL: ${SENTINEL_REDIS_URL:?Set SENTINEL_REDIS_URL in .env.production}
-      SENTINEL_GITHUB_ATTESTATION_TOKEN: null
+      SENTINEL_JWT_SECRET_KEY: ""
+      SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY: ""
+      SENTINEL_GITHUB_ATTESTATION_TOKEN: ""
+      SENTINEL_GITHUB_WEBHOOK_SECRET: ""
+      SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ""
+      POSTGRES_PASSWORD: ""
+      REDIS_PASSWORD: ""
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -181,6 +211,16 @@ services:
     networks:
       - app
       - data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from app.workers.dispatcher import dispatcher_is_healthy; raise SystemExit(0 if dispatcher_is_healthy() else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
 
   backup:
     build:
@@ -201,6 +241,8 @@ services:
       AWS_SHARED_CREDENTIALS_FILE: /tmp/aws-credentials
       BACKUP_STATUS_FILE: /var/lib/sentinel/backup-state/status.json
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       backup-egress-proxy:

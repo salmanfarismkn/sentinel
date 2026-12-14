@@ -53,7 +53,7 @@ jobs:
             exit 1
           fi
           image_base="ghcr.io/${REPOSITORY,,}"
-          for component in api worker frontend; do
+          for component in api worker frontend backup; do
             image="${image_base}-${component}"
             docker pull "$image:$RELEASE_TAG"
             digest="$(docker image inspect --format='{{index .RepoDigests 0}}' "$image:$RELEASE_TAG")"
@@ -70,11 +70,12 @@ jobs:
           API_DIGEST: ${{ steps.images.outputs.api_digest }}
           WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
           FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
+          BACKUP_DIGEST: ${{ steps.images.outputs.backup_digest }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           identity_pattern="$(python -c 'import os,re; repo=re.escape(os.environ["GITHUB_REPOSITORY"]); tag=re.escape(os.environ["RELEASE_TAG"]); print(r"^https://github\.com/"+repo+r"/\.github/workflows/(artifact-signing|release-artifacts)\.yml@refs/tags/"+tag+r"$")')"
-          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST"; do
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
             cosign verify \
               --certificate-identity-regexp "$identity_pattern" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -98,6 +99,7 @@ jobs:
           API_DIGEST: ${{ steps.images.outputs.api_digest }}
           WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
           FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
+          BACKUP_DIGEST: ${{ steps.images.outputs.backup_digest }}
         run: |
           set -euo pipefail
           if [[ ! "$PRODUCTION_SSH_HOST" =~ ^[A-Za-z0-9.-]+$ ||
@@ -109,7 +111,7 @@ jobs:
             echo "Configure the production SSH host, user, absolute deploy directory, key, and pinned known-hosts in the production environment" >&2
             exit 1
           fi
-          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST"; do
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
             if [[ ! "$digest" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
               echo "Refusing to deploy an invalid image digest" >&2
               exit 1
@@ -140,15 +142,18 @@ jobs:
              export SENTINEL_API_IMAGE='$API_DIGEST'
              export SENTINEL_WORKER_IMAGE='$WORKER_DIGEST'
              export SENTINEL_FRONTEND_IMAGE='$FRONTEND_DIGEST'
-             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull
-             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml up -d --no-build --remove-orphans
+             export SENTINEL_BACKUP_IMAGE='$BACKUP_DIGEST'
+             docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull
+             docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml up -d --no-build --remove-orphans
              for attempt in \$(seq 1 60); do
-               if docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T api python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)\"; then
-                 docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all
+               if docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T api python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)\" &&
+                  docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T api python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/worker', timeout=3)\" &&
+                  docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml exec -T dispatcher python -c \"from app.workers.dispatcher import dispatcher_is_healthy; raise SystemExit(0 if dispatcher_is_healthy() else 1)\"; then
+                 docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all
                  exit 0
                fi
                sleep 5
              done
-             echo 'Sentinel API readiness check timed out' >&2
-             docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all >&2
+             echo 'Sentinel service readiness check timed out' >&2
+             docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all >&2
              exit 1"

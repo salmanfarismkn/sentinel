@@ -1,3 +1,6 @@
+import ctypes
+import os
+import platform
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -10,6 +13,31 @@ from app.services.health import get_redis_client
 
 logger = get_logger(__name__)
 _WORKER_KEY_PREFIX = "sentinel:workers:"
+_PR_SET_DUMPABLE = 4
+_WORKER_SECRET_ENVIRONMENT = (
+    "SENTINEL_DATABASE_URL",
+    "SENTINEL_REDIS_URL",
+    "SENTINEL_JWT_SECRET_KEY",
+    "SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY",
+    "SENTINEL_GITHUB_ATTESTATION_TOKEN",
+    "SENTINEL_GITHUB_WEBHOOK_SECRET",
+    "SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY",
+    "POSTGRES_PASSWORD",
+    "REDIS_PASSWORD",
+)
+
+
+def harden_worker_process() -> None:
+    for name in _WORKER_SECRET_ENVIRONMENT:
+        os.environ.pop(name, None)
+
+    if platform.system() != "Linux":
+        return
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 class WorkerHeartbeatMiddleware(Middleware):
@@ -20,6 +48,7 @@ class WorkerHeartbeatMiddleware(Middleware):
 
     def after_worker_boot(self, broker, worker) -> None:
         del broker, worker
+        harden_worker_process()
         settings = get_settings()
         self._stop.clear()
         self._key = f"{_WORKER_KEY_PREFIX}{uuid4()}"

@@ -242,9 +242,12 @@ docker compose \
   backup restore <restic-snapshot-id> /restore
 ```
 
-The directory contains the custom-format `database.dump` and
+The directory contains the custom-format
+`tmp/sentinel-backup-staging/database.dump` and
 `var/lib/sentinel/artifacts`. The restore command checks the database dump and
-every restored SBOM against the encrypted snapshot manifest. Then use an isolated PostgreSQL container and a disposable volume/network to
+every restored SBOM against the encrypted snapshot manifest. Use the dump at
+`/restore/tmp/sentinel-backup-staging/database.dump` for the PostgreSQL restore
+below. Then use an isolated PostgreSQL container and a disposable volume/network to
 restore the dump with the `pg_restore` client from the same backup image. The
 backup image's PostgreSQL client version must be at least as new as the
 `pg_dump` archive format. The backup image includes PostgreSQL 16 client tools to match
@@ -256,12 +259,13 @@ docker compose \
   --env-file .env.production \
   --env-file .env.backup.production \
   -f compose.yaml -f compose.production.yaml run --rm \
+  -v /srv/sentinel-restore-test:/restore:ro \
   -v /etc/sentinel/restore/pgpass:/tmp/restore-pgpass:ro \
   -e PGPASSFILE=/tmp/restore-pgpass \
   --entrypoint pg_restore backup \
   --no-owner --no-acl --exit-on-error \
   -h <isolated-postgres-host> -U <isolated-restore-role> \
-  -d sentinel <restored-dump-path>
+  -d sentinel /restore/tmp/sentinel-backup-staging/database.dump
 ```
 
 Do not connect the restore target to the production network or reuse the

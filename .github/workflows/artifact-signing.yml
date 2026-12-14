@@ -21,6 +21,12 @@ on:
       frontend_digest:
         required: true
         type: string
+      backup_image:
+        required: true
+        type: string
+      backup_digest:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -61,6 +67,10 @@ jobs:
         env:
           IMAGE: ${{ inputs.frontend_image }}@${{ inputs.frontend_digest }}
         run: cosign sign --yes "$IMAGE"
+      - name: Sign backup image
+        env:
+          IMAGE: ${{ inputs.backup_image }}@${{ inputs.backup_digest }}
+        run: cosign sign --yes "$IMAGE"
       - name: Attest API build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -78,6 +88,12 @@ jobs:
         with:
           subject-name: ${{ inputs.frontend_image }}
           subject-digest: ${{ inputs.frontend_digest }}
+          push-to-registry: true
+      - name: Attest backup build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.backup_image }}
+          subject-digest: ${{ inputs.backup_digest }}
           push-to-registry: true
       - name: Attest API SBOM
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
@@ -99,4 +115,11 @@ jobs:
           subject-name: ${{ inputs.frontend_image }}
           subject-digest: ${{ inputs.frontend_digest }}
           sbom-path: ${{ runner.temp }}/release-sboms/frontend.cdx.json
+          push-to-registry: true
+      - name: Attest backup SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.backup_image }}
+          subject-digest: ${{ inputs.backup_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/backup.cdx.json
           push-to-registry: true

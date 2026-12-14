@@ -22,3 +22,5 @@ frontend/dist
 **/*.log
 artifacts
 tmp
+secrets/
+**/secrets/

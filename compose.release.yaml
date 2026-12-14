@@ -23,3 +23,13 @@ services:
     image: ${SENTINEL_FRONTEND_IMAGE:?Set SENTINEL_FRONTEND_IMAGE to a published image digest}
     build: !reset null
     pull_policy: always
+
+  backup:
+    image: ${SENTINEL_BACKUP_IMAGE:?Set SENTINEL_BACKUP_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
+  backup-egress-proxy:
+    image: ${SENTINEL_BACKUP_IMAGE:?Set SENTINEL_BACKUP_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always

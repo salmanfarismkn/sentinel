@@ -14,6 +14,17 @@ from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
+from app.services import auth_rate_limit
+
+
+class _RateLimitRedis:
+    def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
+
+    def eval(self, script: str, numkeys: int, key: str, window: int) -> int:
+        del script, numkeys, window
+        self.counters[key] = self.counters.get(key, 0) + 1
+        return self.counters[key]
 
 
 @pytest.fixture
@@ -55,6 +66,8 @@ def client(database_engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestCli
         github_api_url="https://api.github.test",
     )
     monkeypatch.setattr(config, "get_settings", lambda: settings)
+    rate_limit_redis = _RateLimitRedis()
+    monkeypatch.setattr(auth_rate_limit, "get_redis_client", lambda: rate_limit_redis)
     test_session_factory = sessionmaker(
         bind=database_engine,
         autoflush=False,
