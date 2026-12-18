@@ -53,7 +53,7 @@ jobs:
             exit 1
           fi
           image_base="ghcr.io/${REPOSITORY,,}"
-          for component in api worker frontend backup; do
+          for component in api worker scanner scanner-runner scanner-egress-proxy frontend backup; do
             image="${image_base}-${component}"
             docker pull "$image:$RELEASE_TAG"
             digest="$(docker image inspect --format='{{index .RepoDigests 0}}' "$image:$RELEASE_TAG")"
@@ -61,7 +61,8 @@ jobs:
               echo "Registry did not return an immutable digest for $component" >&2
               exit 1
             fi
-            echo "${component}_digest=$digest" >> "$GITHUB_OUTPUT"
+            component_key="${component//-/_}"
+            echo "${component_key}_digest=$digest" >> "$GITHUB_OUTPUT"
           done
       - name: Verify release signatures and provenance
         env:
@@ -69,13 +70,16 @@ jobs:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
           API_DIGEST: ${{ steps.images.outputs.api_digest }}
           WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
+          SCANNER_DIGEST: ${{ steps.images.outputs.scanner_digest }}
+          SCANNER_RUNNER_DIGEST: ${{ steps.images.outputs.scanner_runner_digest }}
+          SCANNER_EGRESS_PROXY_DIGEST: ${{ steps.images.outputs.scanner_egress_proxy_digest }}
           FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
           BACKUP_DIGEST: ${{ steps.images.outputs.backup_digest }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           identity_pattern="$(python -c 'import os,re; repo=re.escape(os.environ["GITHUB_REPOSITORY"]); tag=re.escape(os.environ["RELEASE_TAG"]); print(r"^https://github\.com/"+repo+r"/\.github/workflows/(artifact-signing|release-artifacts)\.yml@refs/tags/"+tag+r"$")')"
-          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$SCANNER_DIGEST" "$SCANNER_RUNNER_DIGEST" "$SCANNER_EGRESS_PROXY_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
             cosign verify \
               --certificate-identity-regexp "$identity_pattern" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
@@ -92,12 +96,16 @@ jobs:
           PRODUCTION_SSH_HOST: ${{ vars.PRODUCTION_SSH_HOST }}
           PRODUCTION_SSH_USER: ${{ vars.PRODUCTION_SSH_USER }}
           PRODUCTION_DEPLOY_DIR: ${{ vars.PRODUCTION_DEPLOY_DIR }}
+          PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET: ${{ vars.PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET }}
           PRODUCTION_SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
           PRODUCTION_SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
           API_DIGEST: ${{ steps.images.outputs.api_digest }}
           WORKER_DIGEST: ${{ steps.images.outputs.worker_digest }}
+          SCANNER_DIGEST: ${{ steps.images.outputs.scanner_digest }}
+          SCANNER_RUNNER_DIGEST: ${{ steps.images.outputs.scanner_runner_digest }}
+          SCANNER_EGRESS_PROXY_DIGEST: ${{ steps.images.outputs.scanner_egress_proxy_digest }}
           FRONTEND_DIGEST: ${{ steps.images.outputs.frontend_digest }}
           BACKUP_DIGEST: ${{ steps.images.outputs.backup_digest }}
         run: |
@@ -107,11 +115,12 @@ jobs:
                 ! "$PRODUCTION_DEPLOY_DIR" =~ ^/[A-Za-z0-9._/-]+$ ||
                 "$PRODUCTION_DEPLOY_DIR" == *".."* ||
                 -z "$PRODUCTION_SSH_PRIVATE_KEY" ||
-                -z "$PRODUCTION_SSH_KNOWN_HOSTS" ]]; then
-            echo "Configure the production SSH host, user, absolute deploy directory, key, and pinned known-hosts in the production environment" >&2
+                -z "$PRODUCTION_SSH_KNOWN_HOSTS" ||
+                ! "$PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET" =~ ^/run/user/[0-9]+/docker\.sock$ ]]; then
+            echo "Configure the production SSH host, user, deploy directory, rootless scanner socket, SSH key, and known-hosts" >&2
             exit 1
           fi
-          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
+          for digest in "$API_DIGEST" "$WORKER_DIGEST" "$SCANNER_DIGEST" "$SCANNER_RUNNER_DIGEST" "$SCANNER_EGRESS_PROXY_DIGEST" "$FRONTEND_DIGEST" "$BACKUP_DIGEST"; do
             if [[ ! "$digest" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]; then
               echo "Refusing to deploy an invalid image digest" >&2
               exit 1
@@ -129,18 +138,39 @@ jobs:
             -o "UserKnownHostsFile=$known_hosts_file" -o ConnectTimeout=20)
           remote="$PRODUCTION_SSH_USER@$PRODUCTION_SSH_HOST"
 
-          ssh "${ssh_options[@]}" "$remote" "install -d -m 0750 -- '$PRODUCTION_DEPLOY_DIR'"
+          ssh "${ssh_options[@]}" "$remote" \
+            "install -d -m 0750 -- '$PRODUCTION_DEPLOY_DIR'"
           scp "${ssh_options[@]}" compose.yaml compose.production.yaml compose.release.yaml \
+            compose.scanner-engine.yaml .env.scanner-engine.example \
             "$remote:$PRODUCTION_DEPLOY_DIR/"
 
           printf '%s' "$GHCR_TOKEN" | ssh "${ssh_options[@]}" "$remote" \
-            "docker login ghcr.io --username '$GHCR_USER' --password-stdin"
+            "set -eu
+             docker login ghcr.io --username '$GHCR_USER' --password-stdin
+             trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT"
+          printf '%s' "$GHCR_TOKEN" | ssh "${ssh_options[@]}" "$remote" \
+            "set -eu
+             cd '$PRODUCTION_DEPLOY_DIR'
+             scanner_engine_host='unix://$PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET'
+             if ! DOCKER_HOST=\"\$scanner_engine_host\" docker info --format '{{json .SecurityOptions}}' | grep -Fiq 'name=rootless'; then
+               echo 'The configured scanner Docker socket is not a verified rootless engine' >&2
+               exit 1
+             fi
+             DOCKER_HOST=\"\$scanner_engine_host\" docker login ghcr.io --username '$GHCR_USER' --password-stdin
+             trap 'DOCKER_HOST=\"\$scanner_engine_host\" docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+             export SENTINEL_SCANNER_EGRESS_PROXY_IMAGE='$SCANNER_EGRESS_PROXY_DIGEST'
+             DOCKER_HOST=\"\$scanner_engine_host\" docker pull '$SCANNER_DIGEST'
+             DOCKER_HOST=\"\$scanner_engine_host\" docker compose --env-file .env.scanner-engine -f compose.scanner-engine.yaml pull
+             DOCKER_HOST=\"\$scanner_engine_host\" docker compose --env-file .env.scanner-engine -f compose.scanner-engine.yaml up -d --no-build --wait --wait-timeout 120"
           ssh "${ssh_options[@]}" "$remote" \
             "set -eu
              trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
              cd '$PRODUCTION_DEPLOY_DIR'
              export SENTINEL_API_IMAGE='$API_DIGEST'
              export SENTINEL_WORKER_IMAGE='$WORKER_DIGEST'
+             export SENTINEL_SCANNER_IMAGE='$SCANNER_DIGEST'
+             export SENTINEL_SCANNER_RUNNER_IMAGE='$SCANNER_RUNNER_DIGEST'
+             export SENTINEL_SCANNER_EGRESS_PROXY_IMAGE='$SCANNER_EGRESS_PROXY_DIGEST'
              export SENTINEL_FRONTEND_IMAGE='$FRONTEND_DIGEST'
              export SENTINEL_BACKUP_IMAGE='$BACKUP_DIGEST'
              docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull

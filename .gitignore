@@ -4,6 +4,7 @@
 !.env.production.example
 !.env.backup.production.example
 !.env.backup.test.example
+!.env.scanner-engine.example
 .venv/
 __pycache__/
 .pytest_cache/

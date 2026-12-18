@@ -19,6 +19,11 @@ services:
     build: !reset null
     pull_policy: always
 
+  scanner-runner:
+    image: ${SENTINEL_SCANNER_RUNNER_IMAGE:?Set SENTINEL_SCANNER_RUNNER_IMAGE to a published image digest}
+    build: !reset null
+    pull_policy: always
+
   frontend:
     image: ${SENTINEL_FRONTEND_IMAGE:?Set SENTINEL_FRONTEND_IMAGE to a published image digest}
     build: !reset null

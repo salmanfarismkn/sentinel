@@ -491,17 +491,27 @@ The production overlay keeps PostgreSQL and Redis on an internal network with
 no published ports. The frontend is served as static files by Nginx and proxies
 `/api/` and `/health/` to the API. Only the frontend is published, bound to
 `127.0.0.1:8080`; terminate TLS at a host or cloud ingress and forward the
-original `X-Forwarded-Proto` header. The API and dispatcher images do not
-contain scanner binaries. A separate `worker` build target contains the
-checksum-verified Syft, Grype, Gitleaks, and Trivy tools.
+original `X-Forwarded-Proto` header. The API, dispatcher and worker images do
+not contain scanner binaries. A digest-pinned scanner image contains the
+checksum-verified Syft, Grype, Gitleaks and Trivy tools. The worker submits
+bounded scan inputs to a separate trusted runner; only the runner can access a
+dedicated rootless container engine. Scanner containers receive isolated
+read-only input, separate output, no application credentials and no access to
+the application Docker socket. The scanner runner itself runs with the
+rootless-engine account and receives only that engine's Unix socket, a private
+staging mount, and a dedicated internal control network. Trivy and the Grype
+database updater use an internal-only scanner network and a domain-allowlisted
+HTTPS proxy. See [scanner isolation operations](./docs/scanner-isolation.md)
+before configuring the production overlay.
 
 ### Required production environment
 
 Copy `.env.production.example` to `.env.production`, then replace every blank
 required value before starting the deployment. Also copy
 `.env.backup.production.example` to `.env.backup.production` and configure its
-repository, region, endpoint, and mounted secret-file paths. The registry encryption key may
-remain blank only if private-registry credentials will not be used:
+repository, region, endpoint, and mounted secret-file paths. The registry
+encryption key may remain blank only if private-registry credentials will not
+be used:
 
 | Variable | Purpose |
 | --- | --- |
@@ -513,7 +523,21 @@ remain blank only if private-registry credentials will not be used:
 | `SENTINEL_AUTH_TRUSTED_PROXY_CIDRS` | Docker subnet(s) allowed to provide the forwarded client IP |
 | `SENTINEL_GITHUB_TOKEN_ENCRYPTION_KEY` | Fernet key for stored GitHub credentials |
 | `SENTINEL_GITHUB_WEBHOOK_SECRET` | Shared secret for GitHub webhook signature validation |
-| `SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY` | Fernet key, required only when using private-registry credentials |
+| `SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY` | Fernet key for stored registry credentials; production runner mode currently rejects scans that require these credentials |
+| `SENTINEL_SCANNER_RUNNER_TOKEN` | Random bearer token shared only by the worker and scanner runner |
+| `SENTINEL_SCANNER_IMAGE` | Immutable digest of the signed scanner image |
+| `SCANNER_ROOTLESS_DOCKER_SOCKET` | Host path to the dedicated rootless Docker socket |
+| `SCANNER_RUNNER_UID`, `SCANNER_RUNNER_GID` | Numeric UID/GID of the rootless engine account |
+| `SCANNER_RUNNER_STAGING_DIR` | Private host path mounted identically into the runner and scanner engine |
+| `SENTINEL_SCANNER_EGRESS_ALLOWED_DOMAINS` | Public registry/database domains allowed by the scanner egress proxy |
+| `SENTINEL_SCANNER_EGRESS_CLIENT_SUBNET` | Non-overlapping scanner-internal IPv4 subnet; match `.env.scanner-engine` |
+
+The rootless scanner engine has a separate `.env.scanner-engine` file. Set
+`SENTINEL_SCANNER_EGRESS_PROXY_IMAGE` there to the signed proxy digest. The
+deployment workflow also requires the production environment variable
+`PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET` containing the dedicated host
+socket path (for example, `/run/user/1001/docker.sock`); the SSH deployment
+account must own that rootless daemon socket.
 
 Use URL-safe random hex for the database and Redis passwords. For example, run
 `python -c "import secrets; print(secrets.token_hex(32))"` twice and use each
@@ -530,18 +554,28 @@ that exact value in the GitHub webhook settings. Keep `.env.production` out of
 version control and do not pass secrets as Docker build arguments. Optional
 scanner limits, timeouts, intelligence endpoints, and logging settings are
 listed in `.env.example` and defaulted in
-`backend/app/core/config.py`. Persistent PostgreSQL, Redis, SBOM, and Grype
-data use named Docker volumes. Back these volumes up using your
-organization's approved storage and recovery procedures.
+`backend/app/core/config.py`. PostgreSQL, Redis, and SBOM data use named Docker
+volumes. The Grype database cache lives under the private scanner-runner
+staging path. Back up persistent application data using your organization's
+approved storage and recovery procedures.
+
+Before starting the production Compose stack, prepare the dedicated rootless
+engine, its allowlisted egress proxy, and the scanner image as described in
+the [scanner isolation runbook](./docs/scanner-isolation.md). Production
+deployment must use the published, signed image digests via
+`compose.release.yaml`; local `scanner_execution_mode=local` is not a
+production isolation boundary.
 
 ### Start, inspect, and stop production services
 
 From the repository root in PowerShell:
 
 ```powershell
-docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml up --build -d
-docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml ps --all
-docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml logs api worker dispatcher migrate frontend backup backup-egress-proxy
+# First set the image variables to the signed digests from the verified release.
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml pull
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml up -d
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml ps --all
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml logs api worker scanner-runner dispatcher migrate frontend backup backup-egress-proxy
 ```
 
 Compose runs Alembic migrations as a one-shot service before starting the API,
@@ -552,9 +586,9 @@ liveness check. The worker health check observes its Redis heartbeat.
 
 Production containers use non-root users, read-only application filesystems,
 dropped Linux capabilities, `no-new-privileges`, health checks, bounded
-resources, and restart policies. The scanner worker has a no-exec temporary
-workspace and no Docker socket. Production scan jobs are processed one at a
-time to keep the configured workspace and memory bounds meaningful.
+resources, and restart policies. The worker has a no-exec temporary workspace
+and no Docker socket. Production scan jobs are processed one at a time to keep
+the configured workspace and memory bounds meaningful.
 PostgreSQL and Redis are not host-published.
 The app network still has outbound access for GitHub and vulnerability
 intelligence; enforce egress allowlists at the host or infrastructure layer.
@@ -564,7 +598,7 @@ be sized and monitored for the deployment workload.
 Stop production services without deleting persistent data:
 
 ```powershell
-docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml down
+docker compose --env-file .env.production --env-file .env.backup.production -f compose.yaml -f compose.production.yaml -f compose.release.yaml down
 ```
 
 Do not use `down --volumes` for a deployment with data to preserve.
@@ -800,7 +834,8 @@ protect version tags (for example with a `v*` tag ruleset) so untrusted users
 cannot trigger a release from an arbitrary ref.
 
 Release images are pushed as `ghcr.io/<owner>/<repository>-api`,
-`-worker`, `-frontend`, and `-backup`, tagged with the release version. Their deployment
+`-worker`, `-scanner`, `-scanner-runner`, `-scanner-egress-proxy`,
+`-frontend`, and `-backup`, tagged with the release version. Their deployment
 references use registry digests, not mutable tags. The release job also
 uploads CycloneDX JSON SBOMs as a `release-sboms` workflow artifact with a
 90-day retention period. The image-build workflow embeds a BuildKit SBOM
@@ -819,6 +854,7 @@ approval is required. Add these environment-level variables:
 | `PRODUCTION_SSH_HOST` | DNS name or IP address of the production Compose host |
 | `PRODUCTION_SSH_USER` | Dedicated deployment account |
 | `PRODUCTION_DEPLOY_DIR` | Absolute deployment directory, for example `/opt/sentinel` |
+| `PRODUCTION_SCANNER_ROOTLESS_DOCKER_SOCKET` | Dedicated rootless engine socket path, such as `/run/user/1001/docker.sock` |
 
 Add these environment-level secrets:
 
@@ -827,14 +863,17 @@ Add these environment-level secrets:
 | `PRODUCTION_SSH_PRIVATE_KEY` | Private key for the dedicated deployment account |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | Pre-verified SSH host key entry; do not generate trust with `ssh-keyscan` during deployment |
 
-Provision both `.env.production` and `.env.backup.production` on the host before
-the first deployment; the workflow deliberately does not copy or print them.
-The deployment loads both files for Compose interpolation. Install Docker Engine and the
-Compose plugin, grant the deployment account only the access needed to deploy
-the application, configure outbound access to GHCR, and arrange TLS termination
-in front of `127.0.0.1:8080`. The workflow copies only the Compose files,
-verifies each API, worker, frontend, and backup release image before connecting,
-pulls and deploys exact digests,
+Provision `.env.production`, `.env.backup.production`, and `.env.scanner-engine`
+on the host before the first deployment; the workflow deliberately does not
+copy or print them. Keep the scanner allowlist and subnet identical between
+the production and scanner-engine files. The deployment loads both production
+files for Compose interpolation. Install Docker Engine and Docker Compose
+plugin v2.24 or newer. Grant the deployment account only the access needed to
+deploy the application, configure outbound access to GHCR, and arrange TLS
+termination in front of `127.0.0.1:8080`. The workflow copies the Compose files,
+verifies every release image before connecting, pulls the
+scanner and signed proxy digests through the dedicated rootless daemon, starts
+the proxy stack, then deploys exact application digests,
 waits for API readiness, and logs out of GHCR on the host. Persistent volumes
 are not removed. The SSH private key must be usable in non-interactive CI
 (unencrypted, or issued specifically for this deployment); protect it with

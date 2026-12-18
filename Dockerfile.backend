@@ -86,6 +86,29 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 FROM application AS worker
 
+USER root
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+USER sentinel
+
+FROM application AS scanner-runner
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends docker.io \
+    && rm -rf /var/lib/apt/lists/*
+
+USER sentinel
+EXPOSE 8081
+CMD ["python", "-m", "app.scanner_runner"]
+
+FROM application AS scanner
+
 ARG TARGETARCH
 ARG SYFT_VERSION=1.57.2
 ARG SYFT_SHA256_AMD64=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b

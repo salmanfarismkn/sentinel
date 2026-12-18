@@ -15,6 +15,24 @@ on:
       worker_digest:
         required: true
         type: string
+      scanner_image:
+        required: true
+        type: string
+      scanner_digest:
+        required: true
+        type: string
+      scanner_runner_image:
+        required: true
+        type: string
+      scanner_runner_digest:
+        required: true
+        type: string
+      scanner_egress_proxy_image:
+        required: true
+        type: string
+      scanner_egress_proxy_digest:
+        required: true
+        type: string
       frontend_image:
         required: true
         type: string
@@ -63,6 +81,18 @@ jobs:
         env:
           IMAGE: ${{ inputs.worker_image }}@${{ inputs.worker_digest }}
         run: cosign sign --yes "$IMAGE"
+      - name: Sign scanner image
+        env:
+          IMAGE: ${{ inputs.scanner_image }}@${{ inputs.scanner_digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Sign scanner runner image
+        env:
+          IMAGE: ${{ inputs.scanner_runner_image }}@${{ inputs.scanner_runner_digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Sign scanner egress proxy image
+        env:
+          IMAGE: ${{ inputs.scanner_egress_proxy_image }}@${{ inputs.scanner_egress_proxy_digest }}
+        run: cosign sign --yes "$IMAGE"
       - name: Sign frontend image
         env:
           IMAGE: ${{ inputs.frontend_image }}@${{ inputs.frontend_digest }}
@@ -82,6 +112,24 @@ jobs:
         with:
           subject-name: ${{ inputs.worker_image }}
           subject-digest: ${{ inputs.worker_digest }}
+          push-to-registry: true
+      - name: Attest scanner build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.scanner_image }}
+          subject-digest: ${{ inputs.scanner_digest }}
+          push-to-registry: true
+      - name: Attest scanner runner build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.scanner_runner_image }}
+          subject-digest: ${{ inputs.scanner_runner_digest }}
+          push-to-registry: true
+      - name: Attest scanner egress proxy build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ inputs.scanner_egress_proxy_image }}
+          subject-digest: ${{ inputs.scanner_egress_proxy_digest }}
           push-to-registry: true
       - name: Attest frontend build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -108,6 +156,27 @@ jobs:
           subject-name: ${{ inputs.worker_image }}
           subject-digest: ${{ inputs.worker_digest }}
           sbom-path: ${{ runner.temp }}/release-sboms/worker.cdx.json
+          push-to-registry: true
+      - name: Attest scanner SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.scanner_image }}
+          subject-digest: ${{ inputs.scanner_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/scanner.cdx.json
+          push-to-registry: true
+      - name: Attest scanner runner SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.scanner_runner_image }}
+          subject-digest: ${{ inputs.scanner_runner_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/scanner-runner.cdx.json
+          push-to-registry: true
+      - name: Attest scanner egress proxy SBOM
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-name: ${{ inputs.scanner_egress_proxy_image }}
+          subject-digest: ${{ inputs.scanner_egress_proxy_digest }}
+          sbom-path: ${{ runner.temp }}/release-sboms/scanner-egress-proxy.cdx.json
           push-to-registry: true
       - name: Attest frontend SBOM
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1

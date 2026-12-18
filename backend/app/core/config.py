@@ -1,5 +1,6 @@
 from functools import lru_cache
 from ipaddress import ip_network
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -45,6 +46,28 @@ class Settings(BaseSettings):
     scan_worker_heartbeat_ttl_seconds: int = Field(default=30, ge=2, le=900)
     scan_workspace_dir: str | None = None
     sbom_artifact_dir: str | None = None
+    scanner_runner_url: str | None = None
+    scanner_runner_token: SecretStr | None = None
+    scanner_execution_mode: Literal["runner", "local"] = "runner"
+    scanner_runner_timeout_seconds: int = Field(default=1200, ge=1, le=7200)
+    scanner_runner_max_input_bytes: int = Field(
+        default=1_073_741_824,
+        ge=1,
+        le=1_073_741_824,
+    )
+    scanner_runner_max_output_bytes: int = Field(
+        default=104_857_600,
+        ge=1,
+        le=104_857_600,
+    )
+    scanner_runner_host: str = "0.0.0.0"
+    scanner_runner_port: int = Field(default=8081, ge=1, le=65535)
+    scanner_runner_scanner_image: str | None = None
+    scanner_runner_docker_host: str | None = None
+    scanner_runner_docker_bin: str = "docker"
+    scanner_runner_staging_dir: str = "/var/lib/sentinel/scanner-runner"
+    scanner_runner_egress_network: str | None = None
+    scanner_runner_egress_proxy_url: str | None = None
     git_executable: str = "git"
     syft_executable: str = "syft"
     grype_executable: str = "grype"

@@ -21,11 +21,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Build trusted scanner image
-        run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+        run: docker build --pull --target scanner --file Dockerfile.backend --tag sentinel-scanner:ci .
       - name: Scan manifests and lockfiles with Trivy
         run: |
           docker run --rm \
             --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace,readonly" \
-            sentinel-worker:ci \
+            sentinel-scanner:ci \
             trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 \
               --timeout 15m --no-progress /workspace

@@ -82,6 +82,7 @@ services:
       SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
       SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
+      SENTINEL_SCANNER_EXECUTION_MODE: local
     command:
       [
         "dramatiq",

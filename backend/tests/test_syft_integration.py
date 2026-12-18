@@ -5,6 +5,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.scanners.adapters.syft import SyftAdapter
+from app.scanners.process import run_process
 from app.services.sbom_validation import normalize_sbom
 
 
@@ -19,7 +20,7 @@ def test_installed_syft_generates_a_cyclonedx_sbom(tmp_path: Path) -> None:
         "requests==2.32.3\n",
         encoding="utf-8",
     )
-    content = SyftAdapter(timeout_seconds=120).generate(
+    content = SyftAdapter(timeout_seconds=120, process_runner=run_process).generate(
         repository_path=repository_path,
         output_path=tmp_path / "fixture.cdx.json",
     )

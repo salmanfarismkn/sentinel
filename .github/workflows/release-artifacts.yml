@@ -15,6 +15,9 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       api_image: ${{ steps.release.outputs.api_image }}
       worker_image: ${{ steps.release.outputs.worker_image }}
+      scanner_image: ${{ steps.release.outputs.scanner_image }}
+      scanner_runner_image: ${{ steps.release.outputs.scanner_runner_image }}
+      scanner_egress_proxy_image: ${{ steps.release.outputs.scanner_egress_proxy_image }}
       frontend_image: ${{ steps.release.outputs.frontend_image }}
       backup_image: ${{ steps.release.outputs.backup_image }}
     steps:
@@ -51,6 +54,9 @@ jobs:
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "api_image=${image_base}-api" >> "$GITHUB_OUTPUT"
           echo "worker_image=${image_base}-worker" >> "$GITHUB_OUTPUT"
+          echo "scanner_image=${image_base}-scanner" >> "$GITHUB_OUTPUT"
+          echo "scanner_runner_image=${image_base}-scanner-runner" >> "$GITHUB_OUTPUT"
+          echo "scanner_egress_proxy_image=${image_base}-scanner-egress-proxy" >> "$GITHUB_OUTPUT"
           echo "frontend_image=${image_base}-frontend" >> "$GITHUB_OUTPUT"
           echo "backup_image=${image_base}-backup" >> "$GITHUB_OUTPUT"
 
@@ -110,6 +116,12 @@ jobs:
       api_digest: ${{ steps.api.outputs.digest }}
       worker_image: ${{ needs.prepare.outputs.worker_image }}
       worker_digest: ${{ steps.worker.outputs.digest }}
+      scanner_image: ${{ needs.prepare.outputs.scanner_image }}
+      scanner_digest: ${{ steps.scanner.outputs.digest }}
+      scanner_runner_image: ${{ needs.prepare.outputs.scanner_runner_image }}
+      scanner_runner_digest: ${{ steps.scanner_runner.outputs.digest }}
+      scanner_egress_proxy_image: ${{ needs.prepare.outputs.scanner_egress_proxy_image }}
+      scanner_egress_proxy_digest: ${{ steps.scanner_egress_proxy.outputs.digest }}
       frontend_image: ${{ needs.prepare.outputs.frontend_image }}
       frontend_digest: ${{ steps.frontend.outputs.digest }}
       backup_image: ${{ needs.prepare.outputs.backup_image }}
@@ -148,6 +160,38 @@ jobs:
           push: true
           sbom: true
           tags: ${{ needs.prepare.outputs.worker_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish scanner image
+        id: scanner
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.backend
+          target: scanner
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.scanner_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish scanner runner image
+        id: scanner_runner
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.backend
+          target: scanner-runner
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.scanner_runner_image }}:${{ needs.prepare.outputs.tag }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Build and publish scanner egress proxy image
+        id: scanner_egress_proxy
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          file: Dockerfile.scanner-egress-proxy
+          push: true
+          sbom: true
+          tags: ${{ needs.prepare.outputs.scanner_egress_proxy_image }}:${{ needs.prepare.outputs.tag }}
           labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
       - name: Build and publish frontend image
         id: frontend
@@ -192,6 +236,39 @@ jobs:
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           format: cyclonedx-json
           output-file: ${{ runner.temp }}/release-sboms/worker.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate scanner CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.scanner_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/scanner.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate scanner runner CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.scanner_runner_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/scanner-runner.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate scanner egress proxy CycloneDX SBOM
+        uses: anchore/sbom-action@f8bdd1d8ac5e901a77a92f111440fdb1b593736b # v0.20.6
+        with:
+          image: ${{ needs.prepare.outputs.scanner_egress_proxy_image }}:${{ needs.prepare.outputs.tag }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: ${{ runner.temp }}/release-sboms/scanner-egress-proxy.cdx.json
           syft-version: v1.57.2
           upload-artifact: false
           upload-release-assets: false
@@ -268,6 +345,12 @@ jobs:
       api_digest: ${{ needs.publish.outputs.api_digest }}
       worker_image: ${{ needs.publish.outputs.worker_image }}
       worker_digest: ${{ needs.publish.outputs.worker_digest }}
+      scanner_image: ${{ needs.publish.outputs.scanner_image }}
+      scanner_digest: ${{ needs.publish.outputs.scanner_digest }}
+      scanner_runner_image: ${{ needs.publish.outputs.scanner_runner_image }}
+      scanner_runner_digest: ${{ needs.publish.outputs.scanner_runner_digest }}
+      scanner_egress_proxy_image: ${{ needs.publish.outputs.scanner_egress_proxy_image }}
+      scanner_egress_proxy_digest: ${{ needs.publish.outputs.scanner_egress_proxy_digest }}
       frontend_image: ${{ needs.publish.outputs.frontend_image }}
       frontend_digest: ${{ needs.publish.outputs.frontend_digest }}
       backup_image: ${{ needs.publish.outputs.backup_image }}

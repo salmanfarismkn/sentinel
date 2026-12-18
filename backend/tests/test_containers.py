@@ -11,7 +11,7 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.models import (
     ContainerFinding,
     ContainerImage,
@@ -38,6 +38,7 @@ from app.scanners.adapters.trivy import (
     TrivyImageTooLarge,
     TrivyInvalidImage,
     TrivyOutputTooLarge,
+    TrivyRegistryCredentialsUnsupported,
     TrivyTimeout,
 )
 from app.scanners.process import ProcessExecutionError, ProcessTimeoutError
@@ -377,6 +378,27 @@ def test_trivy_adapter_maps_timeout_and_registry_errors(
         TrivyAdapter(process_runner=runner).scan(
             image_reference=f"ghcr.io/team/service@{DIGEST}",
             workspace=workspace,
+        )
+
+
+def test_runner_mode_rejects_registry_credentials_without_forwarding_them(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _patch_registry_resolution(monkeypatch, "8.8.8.8")
+    monkeypatch.setattr(
+        "app.scanners.adapters.trivy.get_settings",
+        lambda: Settings(_env_file=None, scanner_execution_mode="runner"),
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    with pytest.raises(TrivyRegistryCredentialsUnsupported):
+        TrivyAdapter().scan(
+            image_reference=f"ghcr.io/team/service@{DIGEST}",
+            workspace=workspace,
+            username="synthetic-user",
+            password=REGISTRY_PASSWORD,
         )
 
 

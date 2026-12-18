@@ -22,6 +22,7 @@ _WORKER_SECRET_ENVIRONMENT = (
     "SENTINEL_GITHUB_ATTESTATION_TOKEN",
     "SENTINEL_GITHUB_WEBHOOK_SECRET",
     "SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY",
+    "SENTINEL_SCANNER_RUNNER_TOKEN",
     "POSTGRES_PASSWORD",
     "REDIS_PASSWORD",
 )
@@ -48,8 +49,8 @@ class WorkerHeartbeatMiddleware(Middleware):
 
     def after_worker_boot(self, broker, worker) -> None:
         del broker, worker
-        harden_worker_process()
         settings = get_settings()
+        harden_worker_process()
         self._stop.clear()
         self._key = f"{_WORKER_KEY_PREFIX}{uuid4()}"
         self._thread = Thread(

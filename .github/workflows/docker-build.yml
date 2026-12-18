@@ -24,6 +24,12 @@ jobs:
         run: docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
       - name: Build worker image
         run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+      - name: Build scanner image
+        run: docker build --pull --target scanner --file Dockerfile.backend --tag sentinel-scanner:ci .
+      - name: Build scanner runner image
+        run: docker build --pull --target scanner-runner --file Dockerfile.backend --tag sentinel-scanner-runner:ci .
+      - name: Build scanner egress proxy image
+        run: docker build --pull --file Dockerfile.scanner-egress-proxy --tag sentinel-scanner-egress-proxy:ci .
       - name: Build frontend image
         run: docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
       - name: Build backup image

@@ -13,6 +13,10 @@ from app.integrations.container_image_ref import (
     InvalidImageReference,
     parse_image_reference,
 )
+from app.scanners.runner_client import (
+    ScannerRunnerError,
+    execute as execute_on_runner,
+)
 from app.scanners.process import (
     ProcessExecutionError,
     ProcessSizeLimitError,
@@ -37,6 +41,10 @@ class TrivyUnavailable(TrivyExecutionError):
     error_code = "trivy_unavailable"
 
 
+class TrivyEgressUnavailable(TrivyUnavailable):
+    error_code = "trivy_egress_not_configured"
+
+
 class TrivyOutputTooLarge(TrivyExecutionError):
     error_code = "trivy_output_too_large"
 
@@ -47,6 +55,10 @@ class TrivyImageTooLarge(TrivyExecutionError):
 
 class TrivyInvalidImage(TrivyExecutionError):
     error_code = "trivy_invalid_image"
+
+
+class TrivyRegistryCredentialsUnsupported(TrivyExecutionError):
+    error_code = "trivy_registry_credentials_unsupported"
 
 
 def _validate_registry_destination(registry_host: str) -> None:
@@ -96,6 +108,9 @@ class TrivyAdapter:
         self._max_image_size_bytes = (
             max_image_size_bytes or settings.scan_trivy_max_image_size_bytes
         )
+        self._use_runner = (
+            process_runner is None and settings.scanner_execution_mode == "runner"
+        )
         self._run = process_runner or run_process
 
     def scan(
@@ -116,6 +131,35 @@ class TrivyAdapter:
         if (username is None) != (password is None):
             raise TrivyInvalidImage
         _validate_registry_destination(parsed_reference.registry_host)
+
+        if self._use_runner:
+            if username is not None or password is not None:
+                raise TrivyRegistryCredentialsUnsupported
+            try:
+                return execute_on_runner(
+                    operation="trivy",
+                    stage="container",
+                    workspace=workspace_root,
+                    image_reference=parsed_reference.scan_reference,
+                    max_output_bytes=self._max_output_bytes,
+                )
+            except ScannerRunnerError as error:
+                if error.error_code == "scanner_runner_unavailable":
+                    raise TrivyUnavailable from error
+                if error.error_code == "scanner_egress_not_configured":
+                    raise TrivyEgressUnavailable from error
+                if error.error_code in ("trivy_timeout", "scanner_timeout"):
+                    raise TrivyTimeout from error
+                if error.error_code in (
+                    "trivy_output_too_large",
+                    "scanner_output_too_large",
+                ):
+                    raise TrivyOutputTooLarge from error
+                if error.error_code == "trivy_image_too_large":
+                    raise TrivyImageTooLarge from error
+                if error.error_code in ("trivy_invalid_image", "scanner_image_invalid"):
+                    raise TrivyInvalidImage from error
+                raise TrivyExecutionError from error
 
         report_path = workspace_root / "trivy-report.json"
         cache_path = workspace_root / "trivy-cache"

@@ -3,6 +3,11 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from app.core.config import get_settings
+from app.scanners.runner_client import (
+    ScannerRunnerError,
+    create_repository_archive,
+    execute as execute_on_runner,
+)
 from app.scanners.process import (
     ProcessExecutionError,
     ProcessSizeLimitError,
@@ -60,10 +65,38 @@ class SyftAdapter:
         self._timeout_seconds = timeout_seconds or settings.scan_syft_timeout_seconds
         self._max_sbom_size_bytes = max_sbom_size_bytes or settings.scan_max_sbom_size_bytes
         self._parallelism = parallelism or settings.scan_tool_parallelism
+        self._use_runner = (
+            process_runner is None and settings.scanner_execution_mode == "runner"
+        )
         self._run = process_runner or run_process
 
     def generate(self, *, repository_path: Path, output_path: Path) -> bytes:
         workspace = output_path.parent
+        if self._use_runner:
+            archive_path: Path | None = None
+            try:
+                archive_path = create_repository_archive(repository_path, workspace)
+                return execute_on_runner(
+                    operation="syft",
+                    stage="sbom",
+                    workspace=workspace,
+                    input_path=archive_path,
+                    archive=True,
+                    max_output_bytes=self._max_sbom_size_bytes,
+                )
+            except ScannerRunnerError as error:
+                if error.error_code == "scanner_runner_unavailable":
+                    raise SyftUnavailable from error
+                if error.error_code in (
+                    "sbom_too_large",
+                    "scanner_output_too_large",
+                ):
+                    raise SBOMTooLarge from error
+                raise SyftExecutionError from error
+            finally:
+                if archive_path is not None:
+                    archive_path.unlink(missing_ok=True)
+
         try:
             self._run(
                 [

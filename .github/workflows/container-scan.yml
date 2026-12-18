@@ -21,33 +21,53 @@ jobs:
         with:
           persist-credentials: false
       - name: Build trusted scanner image
-        run: docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:scanner .
+        run: docker build --pull --target scanner --file Dockerfile.backend --tag sentinel-scanner:ci .
       - name: Build production images
         run: |
           docker build --pull --target api --file Dockerfile.backend --tag sentinel-api:ci .
           docker build --pull --target worker --file Dockerfile.backend --tag sentinel-worker:ci .
+          docker build --pull --target scanner --file Dockerfile.backend --tag sentinel-scanner:ci .
+          docker build --pull --target scanner-runner --file Dockerfile.backend --tag sentinel-scanner-runner:ci .
           docker build --pull --target production --file Dockerfile.frontend --tag sentinel-frontend:ci .
+          docker build --pull --target backup --file Dockerfile.backup --tag sentinel-backup:ci .
+          docker build --pull --file Dockerfile.scanner-egress-proxy --tag sentinel-scanner-egress-proxy:ci .
       - name: Export image archives
         run: |
           docker save --output "$RUNNER_TEMP/sentinel-api.tar" sentinel-api:ci
           docker save --output "$RUNNER_TEMP/sentinel-worker.tar" sentinel-worker:ci
+          docker save --output "$RUNNER_TEMP/sentinel-scanner.tar" sentinel-scanner:ci
+          docker save --output "$RUNNER_TEMP/sentinel-scanner-runner.tar" sentinel-scanner-runner:ci
           docker save --output "$RUNNER_TEMP/sentinel-frontend.tar" sentinel-frontend:ci
+          docker save --output "$RUNNER_TEMP/sentinel-backup.tar" sentinel-backup:ci
+          docker save --output "$RUNNER_TEMP/sentinel-scanner-egress-proxy.tar" sentinel-scanner-egress-proxy:ci
           chmod 0644 \
             "$RUNNER_TEMP/sentinel-api.tar" \
             "$RUNNER_TEMP/sentinel-worker.tar" \
-            "$RUNNER_TEMP/sentinel-frontend.tar"
+            "$RUNNER_TEMP/sentinel-scanner.tar" \
+            "$RUNNER_TEMP/sentinel-scanner-runner.tar" \
+            "$RUNNER_TEMP/sentinel-frontend.tar" \
+            "$RUNNER_TEMP/sentinel-backup.tar" \
+            "$RUNNER_TEMP/sentinel-scanner-egress-proxy.tar"
       - name: Scan all production images with Trivy
         run: |
           docker run --rm \
             --mount "type=bind,source=$RUNNER_TEMP,target=/scan,readonly" \
-            sentinel-worker:scanner \
+            sentinel-scanner:ci \
             sh -ec '
               result=0
               trivy image --input /scan/sentinel-api.tar --severity HIGH,CRITICAL \
                 --exit-code 1 --timeout 20m --no-progress || result=1
               trivy image --input /scan/sentinel-worker.tar --severity HIGH,CRITICAL \
                 --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-scanner.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-scanner-runner.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
               trivy image --input /scan/sentinel-frontend.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-backup.tar --severity HIGH,CRITICAL \
+                --exit-code 1 --timeout 20m --no-progress || result=1
+              trivy image --input /scan/sentinel-scanner-egress-proxy.tar --severity HIGH,CRITICAL \
                 --exit-code 1 --timeout 20m --no-progress || result=1
               exit "$result"
             '

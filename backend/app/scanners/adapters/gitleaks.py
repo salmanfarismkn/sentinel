@@ -3,6 +3,11 @@ from pathlib import Path
 from typing import Callable
 
 from app.core.config import get_settings
+from app.scanners.runner_client import (
+    ScannerRunnerError,
+    create_repository_archive,
+    execute as execute_on_runner,
+)
 from app.scanners.process import (
     ProcessExecutionError,
     ProcessSizeLimitError,
@@ -51,6 +56,9 @@ class GitleaksAdapter:
         self._max_output_bytes = (
             max_output_bytes or settings.scan_max_gitleaks_output_bytes
         )
+        self._use_runner = (
+            process_runner is None and settings.scanner_execution_mode == "runner"
+        )
         self._run = process_runner or run_process
 
     def scan(
@@ -76,6 +84,40 @@ class GitleaksAdapter:
                 raise GitleaksInvalidRepository
         except OSError as error:
             raise GitleaksInvalidRepository from error
+
+        if self._use_runner:
+            archive_path: Path | None = None
+            try:
+                archive_path = create_repository_archive(repository_root, workspace_root)
+                return execute_on_runner(
+                    operation="gitleaks",
+                    stage="secrets",
+                    workspace=workspace_root,
+                    input_path=archive_path,
+                    archive=True,
+                    include_history=include_history,
+                    max_output_bytes=self._max_output_bytes,
+                )
+            except ScannerRunnerError as error:
+                if error.error_code == "scanner_runner_unavailable":
+                    raise GitleaksUnavailable from error
+                if error.error_code in ("gitleaks_timeout", "scanner_timeout"):
+                    raise GitleaksTimeout from error
+                if error.error_code in (
+                    "gitleaks_output_too_large",
+                    "scanner_output_too_large",
+                ):
+                    raise GitleaksOutputTooLarge from error
+                if error.error_code in (
+                    "gitleaks_invalid_repository",
+                    "scanner_archive_invalid",
+                    "scanner_input_too_large",
+                ):
+                    raise GitleaksInvalidRepository from error
+                raise GitleaksExecutionError from error
+            finally:
+                if archive_path is not None:
+                    archive_path.unlink(missing_ok=True)
 
         null_device = "NUL" if os.name == "nt" else os.devnull
         environment = {

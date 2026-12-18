@@ -17,6 +17,7 @@ def test_worker_hardening_removes_secrets_and_disables_proc_access(
         "SENTINEL_GITHUB_ATTESTATION_TOKEN",
         "SENTINEL_GITHUB_WEBHOOK_SECRET",
         "SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY",
+        "SENTINEL_SCANNER_RUNNER_TOKEN",
         "POSTGRES_PASSWORD",
         "REDIS_PASSWORD",
     )

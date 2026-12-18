@@ -6,6 +6,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.scanners.adapters.gitleaks import GitleaksAdapter
+from app.scanners.process import run_process
 from app.services.secret_normalization import normalize_gitleaks_output
 
 
@@ -23,7 +24,7 @@ def test_installed_gitleaks_detects_only_redacted_synthetic_fixture(
         f"GITHUB_TOKEN={synthetic_token}\n",
         encoding="utf-8",
     )
-    content = GitleaksAdapter(timeout_seconds=120).scan(
+    content = GitleaksAdapter(timeout_seconds=120, process_runner=run_process).scan(
         repository_path=repository_path,
         output_path=tmp_path / "gitleaks.json",
         workspace=tmp_path,

@@ -9,6 +9,10 @@ from typing import Callable, Generator
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.scanners.runner_client import (
+    ScannerRunnerError,
+    execute as execute_on_runner,
+)
 from app.scanners.process import (
     ProcessExecutionError,
     ProcessSizeLimitError,
@@ -146,6 +150,9 @@ class GrypeAdapter:
         else:
             home = Path(os.environ.get("HOME") or Path.home())
             self._db_cache_dir = home / ".cache" / "grype"
+        self._use_runner = (
+            process_runner is None and settings.scanner_execution_mode == "runner"
+        )
         self._run = process_runner or run_process
 
     def _environment(self, workspace_root: Path) -> dict[str, str]:
@@ -354,6 +361,51 @@ class GrypeAdapter:
         output_path: Path,
         workspace: Path,
     ) -> bytes:
+        if self._use_runner:
+            if sbom_path.is_symlink() or not sbom_path.is_file():
+                raise GrypeInvalidSBOM
+            if output_path.is_symlink() or output_path.exists():
+                raise GrypeExecutionError
+            try:
+                workspace_root = workspace.resolve(strict=True)
+                output_parent = output_path.parent.resolve(strict=True)
+                validated_sbom = sbom_path.resolve(strict=True)
+                if output_parent != workspace_root:
+                    raise GrypeExecutionError
+                if validated_sbom.stat().st_size > get_settings().scanner_runner_max_input_bytes:
+                    raise GrypeInvalidSBOM
+            except OSError as error:
+                raise GrypeInvalidSBOM from error
+            try:
+                return execute_on_runner(
+                    operation="grype",
+                    stage="vulnerabilities",
+                    workspace=workspace_root,
+                    input_path=validated_sbom,
+                    max_output_bytes=self._max_output_bytes,
+                )
+            except ScannerRunnerError as error:
+                if error.error_code == "scanner_runner_unavailable":
+                    raise GrypeUnavailable from error
+                if error.error_code == "grype_database_initialization_timeout":
+                    raise GrypeDatabaseInitializationTimeout from error
+                if error.error_code == "grype_database_initialization_failed":
+                    raise GrypeDatabaseInitializationError from error
+                if error.error_code in ("grype_timeout", "scanner_timeout"):
+                    raise GrypeTimeout from error
+                if error.error_code in (
+                    "grype_output_too_large",
+                    "scanner_output_too_large",
+                ):
+                    raise GrypeOutputTooLarge from error
+                if error.error_code in (
+                    "grype_invalid_sbom",
+                    "scanner_input_invalid",
+                    "scanner_input_too_large",
+                ):
+                    raise GrypeInvalidSBOM from error
+                raise GrypeExecutionError from error
+
         if sbom_path.is_symlink() or not sbom_path.is_file():
             raise GrypeInvalidSBOM
         if output_path.is_symlink() or output_path.exists():

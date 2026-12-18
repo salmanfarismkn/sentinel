@@ -66,6 +66,8 @@ services:
       SENTINEL_GITHUB_ATTESTATION_TOKEN: ""
       SENTINEL_GITHUB_WEBHOOK_SECRET: ""
       SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ""
+      SENTINEL_SCANNER_RUNNER_TOKEN: ""
+      SENTINEL_SCANNER_RUNNER_URL: ""
       POSTGRES_PASSWORD: ""
       REDIS_PASSWORD: ""
     restart: "no"
@@ -98,6 +100,8 @@ services:
       SENTINEL_GITHUB_ATTESTATION_TOKEN: ${SENTINEL_GITHUB_ATTESTATION_TOKEN-}
       SENTINEL_GITHUB_WEBHOOK_SECRET: ${SENTINEL_GITHUB_WEBHOOK_SECRET:?Set SENTINEL_GITHUB_WEBHOOK_SECRET in .env.production}
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
+      SENTINEL_SCANNER_RUNNER_TOKEN: ""
+      SENTINEL_SCANNER_RUNNER_URL: ""
       POSTGRES_PASSWORD: ""
       REDIS_PASSWORD: ""
     command:
@@ -146,7 +150,9 @@ services:
       SENTINEL_GITHUB_WEBHOOK_SECRET: ""
       SENTINEL_SCAN_WORKSPACE_DIR: /tmp/sentinel-scan-workspaces
       SENTINEL_SBOM_ARTIFACT_DIR: /var/lib/sentinel/artifacts
-      SENTINEL_GRYPE_DB_CACHE_DIR: /var/lib/sentinel/grype-cache
+      SENTINEL_SCANNER_EXECUTION_MODE: runner
+      SENTINEL_SCANNER_RUNNER_URL: http://scanner-runner:8081
+      SENTINEL_SCANNER_RUNNER_TOKEN: ${SENTINEL_SCANNER_RUNNER_TOKEN:?Set SENTINEL_SCANNER_RUNNER_TOKEN in .env.production}
       POSTGRES_PASSWORD: ""
       REDIS_PASSWORD: ""
       SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ${SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY-}
@@ -173,11 +179,66 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=2g,mode=1777
     volumes: !override
       - sbom_artifacts:/var/lib/sentinel/artifacts
-      - grype_cache:/var/lib/sentinel/grype-cache
     stop_grace_period: 21m
     networks:
       - app
       - data
+      - scanner-control
+    depends_on:
+      scanner-runner:
+        condition: service_healthy
+
+  scanner-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      target: scanner-runner
+    env_file: !override []
+    user: ${SCANNER_RUNNER_UID:?Set SCANNER_RUNNER_UID to the rootless engine user's UID}:${SCANNER_RUNNER_GID:?Set SCANNER_RUNNER_GID to the rootless engine user's GID}
+    environment:
+      HOME: /tmp
+      SENTINEL_LOG_LEVEL: ${SENTINEL_LOG_LEVEL:-INFO}
+      SENTINEL_SCANNER_RUNNER_TOKEN: ${SENTINEL_SCANNER_RUNNER_TOKEN:?Set SENTINEL_SCANNER_RUNNER_TOKEN in .env.production}
+      SENTINEL_SCANNER_RUNNER_SCANNER_IMAGE: ${SENTINEL_SCANNER_IMAGE:?Set SENTINEL_SCANNER_IMAGE to a digest-pinned image}
+      SENTINEL_SCANNER_RUNNER_DOCKER_HOST: unix:///run/scanner-engine/docker.sock
+      SENTINEL_SCANNER_RUNNER_STAGING_DIR: ${SCANNER_RUNNER_STAGING_DIR:?Set SCANNER_RUNNER_STAGING_DIR to an absolute host path}
+      SENTINEL_SCANNER_RUNNER_EGRESS_NETWORK: sentinel-scanner-egress
+      SENTINEL_SCANNER_RUNNER_EGRESS_PROXY_URL: http://egress-proxy:3128
+    volumes:
+      - type: bind
+        source: ${SCANNER_ROOTLESS_DOCKER_SOCKET:?Set SCANNER_ROOTLESS_DOCKER_SOCKET to the dedicated rootless Docker socket}
+        target: /run/scanner-engine/docker.sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SCANNER_RUNNER_STAGING_DIR:?Set SCANNER_RUNNER_STAGING_DIR to an absolute host path}
+        target: ${SCANNER_RUNNER_STAGING_DIR:?Set SCANNER_RUNNER_STAGING_DIR to an absolute host path}
+        bind:
+          create_host_path: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    stop_grace_period: 21m
+    restart: unless-stopped
+    networks:
+      - scanner-control
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health/ready', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   dispatcher:
     build:
@@ -195,6 +256,8 @@ services:
       SENTINEL_GITHUB_ATTESTATION_TOKEN: ""
       SENTINEL_GITHUB_WEBHOOK_SECRET: ""
       SENTINEL_REGISTRY_CREDENTIALS_ENCRYPTION_KEY: ""
+      SENTINEL_SCANNER_RUNNER_TOKEN: ""
+      SENTINEL_SCANNER_RUNNER_URL: ""
       POSTGRES_PASSWORD: ""
       REDIS_PASSWORD: ""
     read_only: true
@@ -342,6 +405,8 @@ networks:
   app:
     internal: false
   data:
+    internal: true
+  scanner-control:
     internal: true
   backup-egress:
     internal: true

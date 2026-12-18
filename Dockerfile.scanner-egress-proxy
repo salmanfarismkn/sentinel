@@ -1,0 +1,15 @@
+FROM python:3.12.16-slim-trixie
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends squid \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/app/scanner_egress_proxy.py /app/scanner_egress_proxy.py
+
+USER 13:13
+WORKDIR /app
+ENTRYPOINT ["python", "scanner_egress_proxy.py"]

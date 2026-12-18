@@ -1,0 +1,46 @@
+services:
+  scanner-egress-proxy:
+    image: ${SENTINEL_SCANNER_EGRESS_PROXY_IMAGE:?Set the signed scanner egress proxy image digest}
+    environment:
+      SENTINEL_SCANNER_EGRESS_ALLOWED_DOMAINS: ${SENTINEL_SCANNER_EGRESS_ALLOWED_DOMAINS:?Set the scanner registry egress allowlist}
+      SENTINEL_SCANNER_EGRESS_CLIENT_SUBNET: ${SENTINEL_SCANNER_EGRESS_CLIENT_SUBNET:-172.30.240.0/24}
+    restart: unless-stopped
+    pull_policy: always
+    user: "13:13"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import socket; s=socket.create_connection(('127.0.0.1',3128),timeout=2); s.close()"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    networks:
+      scanner-egress:
+        aliases:
+          - egress-proxy
+      scanner-public: {}
+
+networks:
+  scanner-egress:
+    name: sentinel-scanner-egress
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${SENTINEL_SCANNER_EGRESS_CLIENT_SUBNET:-172.30.240.0/24}
+  scanner-public:
+    name: sentinel-scanner-public
+    driver: bridge
